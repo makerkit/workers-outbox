@@ -480,7 +480,7 @@ export async function replayJob(
     id: string;
     now: Date | null;
     tenantKey?: TenantScope;
-    onReplayed?: (jobs: { id: string; kind: string }[]) => Promise<void>;
+    onReplayed?: (jobs: { id: string; kind: string }[]) => Promise<void> | void;
   },
 ) {
   if (!isUuid(input.id)) {
@@ -1113,7 +1113,7 @@ export async function replayJobs(
     ids: readonly string[];
     now: Date | null;
     tenantKey?: TenantScope;
-    onReplayed?: (jobs: { id: string; kind: string }[]) => Promise<void>;
+    onReplayed?: (jobs: { id: string; kind: string }[]) => Promise<void> | void;
   },
 ) {
   const rows = await updateByIds(db, input, REPLAY);

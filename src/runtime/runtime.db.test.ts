@@ -868,6 +868,38 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
       ]);
     });
 
+    it.each(['replay', 'replayMany'] as const)(
+      '%s returns the committed result when a queue stalls',
+      async (method) => {
+        const t = setup();
+        const id = await t.enqueue();
+        await t.outbox.cancel({ id }, 'operator');
+        const lanes = laneConnector(driver);
+        const events = recordingEvents();
+        let releasedAtSend = false;
+        const outbox = createOutbox({
+          jobs: [t.job],
+          connect: lanes.connect,
+          events: events.sink,
+          operationTimeoutMs: 500,
+          queue: {
+            send: () => {
+              releasedAtSend = lanes.ends.length === 1 && lanes.ends[0]?.how === 'close';
+              return new Promise<void>(() => {});
+            },
+          },
+        });
+        if (method === 'replay') {
+          expect(await outbox.replay(id)).toBe('replayed');
+        } else {
+          expect(await outbox.replayMany([id])).toEqual({ [id]: 'replayed' });
+        }
+        expect(releasedAtSend).toBe(true);
+        expect(events.of('nudge_failed')).toHaveLength(1);
+        expect(await jobRow(driver, id)).toMatchObject({ status: 'pending' });
+      },
+    );
+
     it('bulk cancel and replay are one statement each and report every id, including misses', async () => {
       const faults = new SqlFaults();
       const t = setup({ faults });

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Available consumer lanes start work immediately and release connections independently, so a smaller PostgreSQL pool can still make progress.
+- Successful single and bulk replays notify the relevant queue after releasing the database connection. Queue delays stay within the remaining action budget and preserve the replay result.
+- Cloudflare queue handlers reject job budgets that cannot make progress.
+
 ## 0.0.5 — 2026-11-19
 
 ### Fixes
