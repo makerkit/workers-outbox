@@ -476,7 +476,12 @@ export async function cancelJob(
 /** Dead or cancelled → pending, with a fresh retry budget. */
 export async function replayJob(
   db: SqlRunner,
-  input: { id: string; now: Date | null; tenantKey?: TenantScope },
+  input: {
+    id: string;
+    now: Date | null;
+    tenantKey?: TenantScope;
+    onReplayed?: (jobs: { id: string; kind: string }[]) => Promise<void>;
+  },
 ) {
   if (!isUuid(input.id)) {
     return 'not_found' as const;
@@ -488,6 +493,8 @@ export async function replayJob(
     now: input.now,
     ...REPLAY,
   });
+
+  if (row?.done) await input.onReplayed?.([{ id: row.id, kind: row.kind }]);
 
   return row ? replayResult(row) : ('not_found' as const);
 }
@@ -1102,9 +1109,16 @@ export async function cancelJobs(
 /** Replays many dead or cancelled jobs in one statement, each with a fresh budget. */
 export async function replayJobs(
   db: SqlRunner,
-  input: { ids: readonly string[]; now: Date | null; tenantKey?: TenantScope },
+  input: {
+    ids: readonly string[];
+    now: Date | null;
+    tenantKey?: TenantScope;
+    onReplayed?: (jobs: { id: string; kind: string }[]) => Promise<void>;
+  },
 ) {
   const rows = await updateByIds(db, input, REPLAY);
+
+  await input.onReplayed?.(rows.filter((row) => row.done).map(({ id, kind }) => ({ id, kind })));
 
   return mapBulk(input.ids, rows, replayResult);
 }

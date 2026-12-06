@@ -400,7 +400,14 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       ),
 
     replay: (id: string, scope: TenantScope = {}) =>
-      withConnection((c) => replayJob(c.db, { id, now: clock.dbNow(), ...tenantScope(scope) })),
+      withConnection((c) =>
+        replayJob(c.db, {
+          id,
+          now: clock.dbNow(),
+          ...tenantScope(scope),
+          onReplayed: (jobs) => runtime.nudge(jobs, 0, { db: c.db }),
+        }),
+      ),
 
     /** Makes a pending or retrying job due now. */
     retryNow: (id: string, scope: TenantScope = {}) =>
@@ -428,7 +435,14 @@ export function createOutbox<const J extends readonly AnyJob[]>(
 
     /** One statement; every id gets a result. */
     replayMany: (ids: readonly string[], scope: TenantScope = {}) =>
-      withConnection((c) => replayJobs(c.db, { ids, now: clock.dbNow(), ...tenantScope(scope) })),
+      withConnection((c) =>
+        replayJobs(c.db, {
+          ids,
+          now: clock.dbNow(),
+          ...tenantScope(scope),
+          onReplayed: (jobs) => runtime.nudge(jobs, 0, { db: c.db }),
+        }),
+      ),
 
     /** Erasure: deletes every job of one tenant, including in-flight ones. Returns the count. */
     eraseTenant: (tenantKey: string, opts: { batch?: number } = {}) =>
