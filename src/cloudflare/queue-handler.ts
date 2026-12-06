@@ -62,8 +62,20 @@ export function createQueueHandler<Env, Ctx = unknown>(
   const drainBudget = options.drainBudget ?? DEFAULT_DRAIN_BUDGET;
   const lane = options.lane ?? 'default';
 
+  for (const [name, budget] of Object.entries({ nudgeBudget, drainBudget })) {
+    if (!Number.isInteger(budget.maxJobs) || budget.maxJobs < 1) {
+      throw new Error(
+        `createQueueHandler: ${name}.maxJobs must be a positive integer, got ${budget.maxJobs}`,
+      );
+    }
+  }
+
   // A nudge whose kind can never fit would re-nudge forever (only time-sliced misses are transient).
-  if (nudgeBudget.deadlineMs < MAX_LEASE_MS || nudgeBudget.deadlineMs > invocationBudgetMs) {
+  if (
+    !Number.isFinite(nudgeBudget.deadlineMs) ||
+    nudgeBudget.deadlineMs < MAX_LEASE_MS ||
+    nudgeBudget.deadlineMs > invocationBudgetMs
+  ) {
     throw new Error(
       `createQueueHandler: nudgeBudget.deadlineMs must be in [${MAX_LEASE_MS}, ${invocationBudgetMs}] (the longest legal lease, the invocation budget), got ${nudgeBudget.deadlineMs}`,
     );

@@ -1,4 +1,6 @@
 import { sql } from 'drizzle-orm';
+import { once } from 'node:events';
+import { createServer, type AddressInfo, type Socket } from 'node:net';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
@@ -83,17 +85,26 @@ describe.skipIf(pgUrls().length === 0).each(drivers)('pg connectors on $name', (
     await connection.destroy();
   });
 
-  it('client: an unreachable server rejects at connectionTimeoutMs', async () => {
-    // A blackhole address: the TCP connect never completes.
-    const connect = createPgConnector(
-      { host: '10.255.255.1', port: 5432, user: 'x', database: 'x' },
-      { connectionTimeoutMs: 300 },
-    );
-    const started = Date.now();
-
-    // The timeout's own error, not a fast EHOSTUNREACH that would pass without the bound.
-    await expect(connect()).rejects.toThrow(/timeout/i);
-    expect(Date.now() - started).toBeLessThan(3_000);
+  it('client: a stalled PostgreSQL handshake rejects at connectionTimeoutMs', async () => {
+    const sockets = new Set<Socket>();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const { port } = server.address() as AddressInfo;
+      const connect = createPgConnector(
+        { host: '127.0.0.1', port, user: 'x', database: 'x' },
+        { connectionTimeoutMs: 300 },
+      );
+      const started = Date.now();
+      await expect(connect()).rejects.toThrow(/timeout/i);
+      expect(Date.now() - started).toBeLessThan(3_000);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('pool: close returns the client, destroy discards it, and listeners never pile up', async () => {

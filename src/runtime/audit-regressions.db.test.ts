@@ -94,6 +94,16 @@ describe('F1: the longest legal job fits the default queue budget', () => {
     ).toThrow(/nudgeBudget/);
   });
 
+  it.each([0, -1, 1.5, NaN, Infinity])('rejects maxJobs=%s before serving a queue', (maxJobs) => {
+    for (const key of ['nudgeBudget', 'drainBudget'] as const) {
+      expect(() =>
+        createQueueHandler(() => undefined as never, {
+          [key]: { maxJobs, deadlineMs: 800_000 },
+        }),
+      ).toThrow(`${key}.maxJobs`);
+    }
+  });
+
   it('rejects an invocation budget beyond the 15-minute consumer limit', () => {
     expect(() =>
       createQueueHandler(() => undefined as never, { invocationBudgetMs: 900_000 }),

@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
+import { Pool } from 'pg';
 import { v7 as uuidv7 } from 'uuid';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
@@ -8,6 +9,7 @@ import type { OutboxDb } from './types';
 
 import { defineJob } from '../core/define-job';
 import { ok } from '../core/outcome';
+import { createPgPoolConnector } from '../pg';
 import { insertJob } from '../store/outbox-store';
 import { pgSuiteDrivers, pgUrls, type PgDriver } from '../test-support/drivers';
 import { createOutbox, RUNTIME } from './create-outbox';
@@ -136,6 +138,35 @@ describe.skipIf(pgUrls().length === 0).each(drivers)('runtime sessions on $name'
     } finally {
       await holder.query('ROLLBACK');
       holder.release();
+    }
+  });
+
+  it('overlapping consumers process their ids when lanes share one pooled connection', async () => {
+    const pool = new Pool({
+      connectionString: driver.pool.options.connectionString!,
+      max: 1,
+      connectionTimeoutMillis: 3_000,
+    });
+    try {
+      const outbox = createOutbox({ jobs: [job], lanes: 2, connect: createPgPoolConnector(pool) });
+      const ids: string[] = [];
+      for (let n = 0; n < 4; n++) {
+        const result = await outbox.enqueue(driver.db, job, {
+          payload: { n },
+          dedupeKey: String(n),
+        });
+        if (result.status !== 'created') throw new Error('expected a new job');
+        ids.push(result.id);
+      }
+      const budget = { maxJobs: 2, deadlineMs: 60_000 };
+      const reports = await Promise.all([
+        outbox[RUNTIME].processNudge(ids.slice(0, 2), budget),
+        outbox[RUNTIME].processNudge(ids.slice(2), budget),
+      ]);
+      expect(reports.map((report) => report.succeeded)).toEqual([2, 2]);
+      expect(pool.idleCount).toBe(1);
+    } finally {
+      await pool.end();
     }
   });
 

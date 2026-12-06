@@ -303,6 +303,23 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     }
   };
 
+  const withReplayNudge = async <T>(
+    work: (db: SqlRunner, onReplayed: (jobs: { id: string; kind: string }[]) => void) => Promise<T>,
+  ) => {
+    const deadlineAt = clock.nowMs() + operationTimeoutMs;
+    let jobs: { id: string; kind: string }[] = [];
+    const result = await withConnection(
+      (connection) =>
+        work(connection.db, (changed) => {
+          jobs = changed;
+        }),
+      deadlineAt,
+    );
+    // The SQL committed and its connection is free. Notification uses the remaining time.
+    await runtime.nudge(jobs, 0, { deadlineAt });
+    return result;
+  };
+
   const outbox: Outbox<J> = {
     /** Runs iff the caller's transaction commits; a duplicate `dedupeKey` returns the existing job. */
     async enqueue<T extends J[number]>(
@@ -400,7 +417,14 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       ),
 
     replay: (id: string, scope: TenantScope = {}) =>
-      withConnection((c) => replayJob(c.db, { id, now: clock.dbNow(), ...tenantScope(scope) })),
+      withReplayNudge((db, onReplayed) =>
+        replayJob(db, {
+          id,
+          now: clock.dbNow(),
+          ...tenantScope(scope),
+          onReplayed,
+        }),
+      ),
 
     /** Makes a pending or retrying job due now. */
     retryNow: (id: string, scope: TenantScope = {}) =>
@@ -428,7 +452,14 @@ export function createOutbox<const J extends readonly AnyJob[]>(
 
     /** One statement; every id gets a result. */
     replayMany: (ids: readonly string[], scope: TenantScope = {}) =>
-      withConnection((c) => replayJobs(c.db, { ids, now: clock.dbNow(), ...tenantScope(scope) })),
+      withReplayNudge((db, onReplayed) =>
+        replayJobs(db, {
+          ids,
+          now: clock.dbNow(),
+          ...tenantScope(scope),
+          onReplayed,
+        }),
+      ),
 
     /** Erasure: deletes every job of one tenant, including in-flight ones. Returns the count. */
     eraseTenant: (tenantKey: string, opts: { batch?: number } = {}) =>

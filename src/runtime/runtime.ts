@@ -282,30 +282,21 @@ export function createRuntime(config: RuntimeConfig) {
     work: (lane: Lane, index: number) => Promise<T>,
     deadlineAt: number = clock.nowMs() + DEFAULT_PHASE_DEADLINE_MS,
   ) {
-    const opening = await Promise.allSettled(
-      Array.from({ length: Math.max(1, count) }, () => openLane(deadlineAt)),
+    const settled = await Promise.allSettled(
+      Array.from({ length: Math.max(1, count) }, async (_, index) => {
+        // Release each lane independently so queued checkouts can reuse a smaller pool.
+        const lane = await openLane(deadlineAt);
+        try {
+          return await work(lane, index);
+        } finally {
+          await lane.close();
+        }
+      }),
     );
-    const lanes = opening.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
-    const failed = opening.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-
-    if (failed) {
-      await Promise.all(lanes.map((lane) => lane.close().catch(() => undefined)));
-      throw failed.reason;
-    }
-
-    try {
-      // Every lane settles before any connection closes: a sibling may still be mid-job.
-      const settled = await Promise.allSettled(lanes.map((lane, index) => work(lane, index)));
-      const rejected = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-
-      if (rejected) {
-        throw rejected.reason;
-      }
-
-      return settled.map((r) => (r as PromiseFulfilledResult<Awaited<T>>).value);
-    } finally {
-      await Promise.all(lanes.map((lane) => lane.close()));
-    }
+    return settled.map((result) => {
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    });
   }
 
   /** One bounded statement on a short-lived lane: its session is destroyed if it overruns. */
@@ -1060,7 +1051,10 @@ export function createRuntime(config: RuntimeConfig) {
 
   /** On `db` when the caller holds an idle connection: a second checkout can deadlock a full pool. */
   async function stampNudges(ids: readonly string[], error: string | null, via: NudgeVia = {}) {
-    if (!config.recordNudges && !via.record) {
+    if (
+      (!config.recordNudges && !via.record) ||
+      (via.deadlineAt !== undefined && clock.nowMs() >= via.deadlineAt)
+    ) {
       return;
     }
 

@@ -846,6 +846,60 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
       ]);
     });
 
+    it('nudges each successfully replayed job once and respects tenant refusals', async () => {
+      const t = setup();
+      const a = await t.enqueue(1);
+      const b = await t.enqueue(2);
+      const waiting = await t.enqueue(3);
+      await t.outbox.cancelMany([a, b], 'operator');
+      t.sent.length = 0;
+
+      expect(await t.outbox.replay(a, { tenantKey: 'other' })).toBe('not_found');
+      expect(await t.outbox.replay(a.toUpperCase())).toBe('replayed');
+      expect(await t.outbox.replay(a)).toBe('not_replayable');
+      expect(await t.outbox.replayMany([b, b.toUpperCase(), waiting])).toEqual({
+        [b]: 'replayed',
+        [b.toUpperCase()]: 'replayed',
+        [waiting]: 'not_replayable',
+      });
+      expect(t.sent).toEqual([
+        { message: { v: 1, type: 'nudge', ids: [a] }, delaySeconds: undefined },
+        { message: { v: 1, type: 'nudge', ids: [b] }, delaySeconds: undefined },
+      ]);
+    });
+
+    it.each(['replay', 'replayMany'] as const)(
+      '%s returns the committed result when a queue stalls',
+      async (method) => {
+        const t = setup();
+        const id = await t.enqueue();
+        await t.outbox.cancel({ id }, 'operator');
+        const lanes = laneConnector(driver);
+        const events = recordingEvents();
+        let releasedAtSend = false;
+        const outbox = createOutbox({
+          jobs: [t.job],
+          connect: lanes.connect,
+          events: events.sink,
+          operationTimeoutMs: 500,
+          queue: {
+            send: () => {
+              releasedAtSend = lanes.ends.length === 1 && lanes.ends[0]?.how === 'close';
+              return new Promise<void>(() => {});
+            },
+          },
+        });
+        if (method === 'replay') {
+          expect(await outbox.replay(id)).toBe('replayed');
+        } else {
+          expect(await outbox.replayMany([id])).toEqual({ [id]: 'replayed' });
+        }
+        expect(releasedAtSend).toBe(true);
+        expect(events.of('nudge_failed')).toHaveLength(1);
+        expect(await jobRow(driver, id)).toMatchObject({ status: 'pending' });
+      },
+    );
+
     it('bulk cancel and replay are one statement each and report every id, including misses', async () => {
       const faults = new SqlFaults();
       const t = setup({ faults });
