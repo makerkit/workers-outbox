@@ -264,16 +264,24 @@ describe('F2: the stored payload is parsed exactly once', () => {
 
     expect(result).toMatchObject({
       status: 'invalid_payload',
-      issues: [{ message: expect.stringMatching(/42 bytes as JSON, over maxMetadataBytes \(32\)/) }],
+      issues: [
+        { message: expect.stringMatching(/42 bytes as JSON, over maxMetadataBytes \(32\)/) },
+      ],
     });
     expect(
-      await driver.db.execute(
-        sql`SELECT 1 FROM "outbox"."job" WHERE dedupe_key = 'big-metadata'`,
-      ),
+      await driver.db.execute(sql`SELECT 1 FROM "outbox"."job" WHERE dedupe_key = 'big-metadata'`),
     ).toMatchObject({ rows: [] });
     expect(() =>
-      createOutbox({ jobs: [job], connect: laneConnector(driver).connect, maxMetadataBytes: 0 }),
+      createOutbox({ jobs: [job], connect: laneConnector(driver).connect, maxMetadataBytes: 1 }),
     ).toThrow(/maxMetadataBytes/);
+    const minimal = createOutbox({
+      jobs: [job],
+      connect: laneConnector(driver).connect,
+      maxMetadataBytes: 2,
+    });
+    expect(
+      await minimal.enqueue(driver.db, job, { payload: 1, dedupeKey: 'empty-metadata' }),
+    ).toMatchObject({ status: 'created' });
   });
 
   it('rejects non-JSON metadata as a controlled enqueue refusal', async () => {
@@ -291,12 +299,12 @@ describe('F2: the stored payload is parsed exactly once', () => {
       ['circular', circular],
       ['bigint', { value: 1n }],
     ] as const) {
-      expect(await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey, metadata })).toMatchObject(
-        {
-          status: 'invalid_payload',
-          issues: [{ message: expect.stringMatching(/metadata is not JSON-serializable/) }],
-        },
-      );
+      expect(
+        await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey, metadata }),
+      ).toMatchObject({
+        status: 'invalid_payload',
+        issues: [{ message: expect.stringMatching(/metadata is not JSON-serializable/) }],
+      });
     }
   });
 

@@ -246,9 +246,9 @@ export function createOutbox<const J extends readonly AnyJob[]>(
 
   const maxMetadataBytes = options.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES;
 
-  if (!Number.isInteger(maxMetadataBytes) || maxMetadataBytes < 1) {
+  if (!Number.isInteger(maxMetadataBytes) || maxMetadataBytes < 2) {
     throw new Error(
-      `createOutbox: maxMetadataBytes must be a positive integer, got ${maxMetadataBytes}`,
+      `createOutbox: maxMetadataBytes must be an integer of at least 2 bytes, got ${maxMetadataBytes}`,
     );
   }
 

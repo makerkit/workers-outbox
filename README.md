@@ -1056,24 +1056,24 @@ export const outboxFor = (env: Env) =>
   });
 ```
 
-| Option               | Purpose                                                                                                                                                                |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `jobs`, `connect`    | Required. Registered jobs and a connection factory.                                                                                                                    |
-| `deps`               | Passed to handlers as `ctx.deps`. Required, and type-checked, once any job declares deps.                                                                              |
-| `queue`              | One Queue, or one per lane. Without it, jobs run on the cron sweep only.                                                                                               |
-| `lanes`              | Connections per invocation. Default 1.                                                                                                                                 |
-| `version`            | e.g. `env.CF_VERSION_METADATA`. Gates newer jobs from older deploys during a rollout.                                                                                  |
-| `events`             | Structured event sink. Misconfigurations surface here (`nudge_skipped`, `settle_failed`, `infra_error`).                                                               |
-| `onTransition`       | Hook run inside the settle transaction. A throw rolls back and retries the job.                                                                                        |
-| `redactError`        | Scrub error messages before they are persisted.                                                                                                                        |
-| `warnAtStreak`       | Emit an event when the same error code repeats this many times.                                                                                                        |
-| `recordNudges`       | Record nudge results on the row (on the lane's idle connection when it holds one). Cron handoff nudges are always recorded: their cooldown reads `nudge_sent_at`.      |
-| `operationTimeoutMs` | Bound for one operator action (`cancel`, `replay`, `retryNow`, …): acquisition, SQL and close. Past it the connection is destroyed and the call rejects. Default 60 s. |
-| `maxPayloadBytes`    | Largest payload accepted, as JSON bytes. Default 256 KiB; larger ones return `invalid_payload`.                                                                        |
-| `maxMetadataBytes`   | Largest metadata accepted, as JSON bytes. Default 256 KiB; non-JSON or larger values return `invalid_payload`. Metadata is durable and read with claims and inspection. |
-| `strictEnqueue`      | `true`: enqueues throw `EnqueueRefusedError` instead of returning `invalid_payload` / `dedupe_conflict`, and `createOutbox` returns a `StrictOutbox`. Default `false`. |
-| `generateId`         | Job id generator. Default `uuidv7()`. Must return a UUID; prefer time-ordered ids for index locality.                                                                  |
-| `clock`              | For tests: see [Testing](#testing).                                                                                                                                    |
+| Option               | Purpose                                                                                                                                                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `jobs`, `connect`    | Required. Registered jobs and a connection factory.                                                                                                                                                          |
+| `deps`               | Passed to handlers as `ctx.deps`. Required, and type-checked, once any job declares deps.                                                                                                                    |
+| `queue`              | One Queue, or one per lane. Without it, jobs run on the cron sweep only.                                                                                                                                     |
+| `lanes`              | Connections per invocation. Default 1.                                                                                                                                                                       |
+| `version`            | e.g. `env.CF_VERSION_METADATA`. Gates newer jobs from older deploys during a rollout.                                                                                                                        |
+| `events`             | Structured event sink. Misconfigurations surface here (`nudge_skipped`, `settle_failed`, `infra_error`).                                                                                                     |
+| `onTransition`       | Hook run inside the settle transaction. A throw rolls back and retries the job.                                                                                                                              |
+| `redactError`        | Scrub error messages before they are persisted.                                                                                                                                                              |
+| `warnAtStreak`       | Emit an event when the same error code repeats this many times.                                                                                                                                              |
+| `recordNudges`       | Record nudge results on the row (on the lane's idle connection when it holds one). Cron handoff nudges are always recorded: their cooldown reads `nudge_sent_at`.                                            |
+| `operationTimeoutMs` | Bound for one operator action (`cancel`, `replay`, `retryNow`, …): acquisition, SQL and close. Past it the connection is destroyed and the call rejects. Default 60 s.                                       |
+| `maxPayloadBytes`    | Largest payload accepted, as JSON bytes. Default 256 KiB; larger ones return `invalid_payload`.                                                                                                              |
+| `maxMetadataBytes`   | Largest metadata accepted, as JSON bytes. Minimum 2 bytes for an empty object. Default 256 KiB; non-JSON or larger values return `invalid_payload`. Metadata is durable and read with claims and inspection. |
+| `strictEnqueue`      | `true`: enqueues throw `EnqueueRefusedError` instead of returning `invalid_payload` / `dedupe_conflict`, and `createOutbox` returns a `StrictOutbox`. Default `false`.                                       |
+| `generateId`         | Job id generator. Default `uuidv7()`. Must return a UUID; prefer time-ordered ids for index locality.                                                                                                        |
+| `clock`              | For tests: see [Testing](#testing).                                                                                                                                                                          |
 
 ### Connections
 
