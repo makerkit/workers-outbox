@@ -1210,13 +1210,13 @@ function mapBulk<R extends string>(
   decide: (row: MatchedRow) => R,
 ) {
   const byId = new Map(rows.map((row) => [row.id, row]));
-  const results: Record<string, R | 'not_found'> = {};
+  const results = new Map<string, R | 'not_found'>();
 
   for (const id of new Set(ids)) {
     // PostgreSQL accepts any-case hex and returns it lowercase; keys stay as the caller wrote them.
     const row = byId.get(id.toLowerCase());
-    results[id] = row ? decide(row) : 'not_found';
+    results.set(id, row ? decide(row) : 'not_found');
   }
 
-  return results;
+  return Object.fromEntries(results);
 }

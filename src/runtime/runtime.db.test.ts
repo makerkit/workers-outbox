@@ -835,6 +835,20 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
       expect(t.lanes.opened).toEqual([]);
     });
 
+    it('checks every entry before either bulk action acquires a connection', async () => {
+      const t = setup();
+      const id = '0190b2a0-0000-7000-8000-000000000001';
+      for (const invalid of [null, 123, 'x'.repeat(37)]) {
+        const ids = [id, invalid] as readonly string[];
+        await expect(t.outbox.cancelMany(ids, 'operator')).rejects.toThrow(/each id/);
+        await expect(t.outbox.replayMany(ids)).rejects.toThrow(/each id/);
+      }
+      expect(t.lanes.opened).toEqual([]);
+      const missing = await t.outbox.cancelMany(['__proto__'], 'operator');
+      expect(Object.hasOwn(missing, '__proto__')).toBe(true);
+      expect(missing['__proto__']).toBe('not_found');
+    });
+
     it('rejects an oversized bulk cancellation reason before opening a connection', async () => {
       const t = setup();
 

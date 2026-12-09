@@ -174,18 +174,30 @@ export const MAX_BULK_OPERATION_IDS = 100;
 export const MAX_BULK_CANCEL_REASON_LENGTH = 2_000;
 
 function boundedBulkIds(operation: 'cancelMany' | 'replayMany', ids: readonly string[]) {
-  if (ids.length > MAX_BULK_OPERATION_IDS) {
+  if (!Array.isArray(ids)) {
+    throw new Error(`outbox.${operation}: ids must be an array`);
+  }
+  const count = ids.length;
+  if (count > MAX_BULK_OPERATION_IDS) {
     throw new Error(
-      `outbox.${operation}: ids must contain at most ${MAX_BULK_OPERATION_IDS} entries, got ${ids.length}`,
+      `outbox.${operation}: ids must contain at most ${MAX_BULK_OPERATION_IDS} entries, got ${count}`,
     );
   }
 
   // Snapshot the bounded input before connection acquisition can yield to caller code.
-  return [...ids];
+  const snapshot: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const id: unknown = ids[index];
+    if (typeof id !== 'string' || id.length > 36) {
+      throw new Error(`outbox.${operation}: each id must be a string of at most 36 characters`);
+    }
+    snapshot.push(id);
+  }
+  return snapshot;
 }
 
 function assertBulkCancelReason(reason: string) {
-  if (reason.length > MAX_BULK_CANCEL_REASON_LENGTH) {
+  if (typeof reason !== 'string' || reason.length > MAX_BULK_CANCEL_REASON_LENGTH) {
     throw new Error(
       `outbox.cancelMany: reason must be at most ${MAX_BULK_CANCEL_REASON_LENGTH} characters`,
     );

@@ -966,7 +966,7 @@ await outbox.eraseTenant(user.orgId); // deletes every job of one tenant
 ```
 
 `cancelMany` and `replayMany` accept at most 100 array entries per call, counting duplicates and
-malformed IDs; chunk larger administrative batches. Oversized calls reject before opening a
+malformed IDs. Each entry must be a string of at most 36 characters. Chunk larger administrative batches. Oversized calls reject before opening a
 database connection. A `cancelMany` reason may contain at most 2,000 characters.
 
 The optional `{ tenantKey }` scope reports out-of-scope jobs as `not_found`. Mind the difference: an omitted `tenantKey` means _any_ tenant, `null` means only jobs enqueued without one. Pass the tenant explicitly whenever an action is on a tenant's behalf.
