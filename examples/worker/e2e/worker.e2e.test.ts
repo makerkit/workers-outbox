@@ -66,10 +66,18 @@ function mailStub() {
     req.on('end', () => {
       if (req.url === '/turnstile/v0/siteverify') {
         const form = new URLSearchParams(body);
+        const unavailable = form.get('response') === 'unavailable';
         const success =
           form.get('secret') === 'test' && form.get('response')?.startsWith('turnstile:');
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ success, action: 'signup', hostname: '127.0.0.1' }));
+        res.end(
+          JSON.stringify({
+            success,
+            action: 'signup',
+            hostname: '127.0.0.1',
+            'error-codes': unavailable ? ['internal-error'] : [],
+          }),
+        );
 
         return;
       }
@@ -405,6 +413,11 @@ describe.skipIf(!wrangler)('example Worker under wrangler dev', () => {
       const { rows } = await pool.query(`SELECT 1 FROM users WHERE email = $1`, [email]);
       expect(rows).toHaveLength(0);
       expect(mail.to(email)).toHaveLength(0);
+    });
+
+    it('reports a Turnstile service failure as unavailable', async () => {
+      const res = await signup('unavailable@example.com', { token: 'unavailable' });
+      expect(res.status).toBe(503);
     });
 
     it('a failed Turnstile proof cannot create a user, job or email', async () => {

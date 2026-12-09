@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import {
-  consumeSignupQuota,
-  SIGNUP_QUOTA,
-  type SignupQuotaWindow,
-} from '../src/signup-guard';
+import { consumeSignupQuota, SIGNUP_QUOTA, type SignupQuotaWindow } from '../src/signup-guard';
 
 const key = (value: number) => value.toString(16).padStart(64, '0');
 

@@ -2,13 +2,13 @@
 
 A minimal Worker: a challenged, rate-limited `POST /signup` inserts a user and enqueues a welcome email in the same transaction; the queue consumer sends it, and the cron trigger is the backstop.
 
-| File                                             | What it shows                                                                        |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| [`src/jobs.ts`](src/jobs.ts)                     | A job with typed `ctx.deps` (`defineJobFor`), outcomes, `signal` and idempotency key |
-| [`src/index.ts`](src/index.ts)                   | `createOutbox` with the shipped `pg` connector, `outbox.transaction`, the handlers   |
-| [`src/schema.ts`](src/schema.ts)                 | Re-exporting the outbox tables for drizzle-kit                                       |
-| [`src/signup-guard.ts`](src/signup-guard.ts)     | Atomic global, source and recipient signup quotas                                    |
-| [`wrangler.jsonc`](wrangler.jsonc)               | Hyperdrive ×2, the queue and its DLQ, the cron trigger, version metadata             |
+| File                                         | What it shows                                                                        |
+| -------------------------------------------- | ------------------------------------------------------------------------------------ |
+| [`src/jobs.ts`](src/jobs.ts)                 | A job with typed `ctx.deps` (`defineJobFor`), outcomes, `signal` and idempotency key |
+| [`src/index.ts`](src/index.ts)               | `createOutbox` with the shipped `pg` connector, `outbox.transaction`, the handlers   |
+| [`src/schema.ts`](src/schema.ts)             | Re-exporting the outbox tables for drizzle-kit                                       |
+| [`src/signup-guard.ts`](src/signup-guard.ts) | Atomic global, source and recipient signup quotas                                    |
+| [`wrangler.jsonc`](wrangler.jsonc)           | Hyperdrive ×2, the queue and its DLQ, the cron trigger, version metadata             |
 
 It is typechecked with the library (`pnpm typecheck`), so it can't drift from the API.
 

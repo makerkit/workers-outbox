@@ -119,11 +119,26 @@ async function verifyTurnstile(
       action?: unknown;
       hostname?: unknown;
       success?: unknown;
+      'error-codes'?: unknown;
     };
 
-    return result.success === true &&
-      result.action === 'signup' &&
-      result.hostname === env.TURNSTILE_HOSTNAME
+    if (result.success !== true) {
+      const codes = result['error-codes'];
+      if (
+        Array.isArray(codes) &&
+        codes.some(
+          (code) =>
+            code === 'internal-error' ||
+            code === 'invalid-input-secret' ||
+            code === 'missing-input-secret',
+        )
+      ) {
+        return 'unavailable';
+      }
+      return 'invalid';
+    }
+
+    return result.action === 'signup' && result.hostname === env.TURNSTILE_HOSTNAME
       ? 'valid'
       : 'invalid';
   } catch {
@@ -134,9 +149,7 @@ async function verifyTurnstile(
 async function quotaKey(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
 
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('');
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 async function checkSignupQuota(env: Env, source: string, recipient: string): Promise<Response> {
