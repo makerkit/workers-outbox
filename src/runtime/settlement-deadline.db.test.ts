@@ -122,7 +122,8 @@ describe('R2: bookkeeping never needs a second connection', () => {
     let calls = 0;
     const job = defineJob({
       kind: 'r2.runaway',
-      timeoutMs: 1,
+      // The runaway handler must start before its timeout, even on a busy CI runner.
+      timeoutMs: 250,
       payload: z.number(),
       // The first attempt ignores its signal; the second job behaves.
       handle: () => (++calls === 1 ? new Promise<never>(() => {}) : Promise.resolve(ok())),

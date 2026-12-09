@@ -347,7 +347,8 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
       const exploding = defineJob({
         kind: 'explode.job',
         payload: z.unknown(),
-        timeoutMs: 1,
+        // The runaway handler must start before its timeout, even on a busy CI runner.
+        timeoutMs: 250,
         handle: () => crash.runaway(),
       });
       const recorded = recordingEvents();
