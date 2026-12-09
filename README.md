@@ -967,7 +967,7 @@ await outbox.eraseTenant(user.orgId); // deletes every job of one tenant
 
 The optional `{ tenantKey }` scope reports out-of-scope jobs as `not_found`. Mind the difference: an omitted `tenantKey` means _any_ tenant, `null` means only jobs enqueued without one. Pass the tenant explicitly whenever an action is on a tenant's behalf.
 
-Read-only inspection lives in `./inspect`: `getJob`, `listJobs`, `countJobs`, `findJobsByCorrelationId`, `countBacklog`, `aggregateAttemptOutcomes`, plus `evaluateBacklog` to grade a backlog count against thresholds. Each query runs in a read-only transaction bounded by `statementTimeoutMs` (default 30 s), so a dashboard can't hold a connection indefinitely. A nonzero timeout requires a runner with `transaction()` support; pass `0` only to rely explicitly on a session-level timeout:
+Read-only inspection lives in `./inspect`: `getJob`, `listJobs`, `countJobs`, `findJobsByCorrelationId`, `countBacklog`, `aggregateAttemptOutcomes`, plus `evaluateBacklog` to grade a backlog count against thresholds. Inspection applies `statementTimeoutMs` (default 30 s) to each SQL statement in its transaction. Configure the pool’s checkout timeout separately to bound the wait for a connection. A nonzero timeout requires a runner with `transaction()` support; pass `0` only to rely explicitly on a session-level timeout:
 
 ```ts
 import { getJob, listJobs } from '@makerkit/workers-outbox/inspect';

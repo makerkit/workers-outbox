@@ -27,6 +27,13 @@ describe('inspection security bounds', () => {
     }
   });
 
+  it('validates the complete pagination cursor before checkout', async () => {
+    const valid = '2026-01-01T00:00:00.000Z|0190b2a0-0000-7000-8000-000000000001';
+    for (const cursor of [valid + '|extra', valid.replace('01-01', '02-31'), '']) {
+      await expect(listJobs(noQueryRunner, { limit: 1, cursor })).rejects.toThrow(/invalid cursor/);
+    }
+  });
+
   it('rejects invalid aggregate row and window bounds before querying', async () => {
     for (const maxRows of invalidValues(MAX_INSPECT_AGGREGATE_ROWS)) {
       await expect(

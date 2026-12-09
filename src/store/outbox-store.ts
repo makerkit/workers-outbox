@@ -704,9 +704,9 @@ const jobSummaryColumns = sql`j.id, j.kind, j.status, j.dedupe_key, j.tenant_key
 export async function listJobs(
   db: SqlRunner,
   input: JobFilter & { limit: number; cursor?: string | null; order?: 'asc' | 'desc' },
+  after = parseCursor(input.cursor),
 ) {
   const { limit } = input;
-  const after = input.cursor ? parseCursor(input.cursor) : null;
   const descending = input.order === 'desc';
   const comparison = descending ? sql`<` : sql`>`;
   const direction = descending ? sql`DESC` : sql`ASC`;
@@ -899,13 +899,22 @@ function toJobSummary(row: JobSummaryRow): JobSummary {
   };
 }
 
-function parseCursor(cursor: string) {
-  const [createdAt = '', id = ''] = cursor.split('|');
-
-  if (!isUuid(id) || Number.isNaN(Date.parse(createdAt))) {
-    throw new Error(`listJobs: invalid cursor ${JSON.stringify(cursor)}`);
+export function parseCursor(cursor: string | null | undefined) {
+  if (cursor == null) return null;
+  // toISOString emits either 24 or 27 characters, followed by a separator and UUID.
+  if (typeof cursor !== 'string' || cursor.length > 64) throw new Error('listJobs: invalid cursor');
+  const separator = cursor.indexOf('|');
+  const createdAt = cursor.slice(0, separator);
+  const id = cursor.slice(separator + 1);
+  const time = Date.parse(createdAt);
+  if (
+    separator < 0 ||
+    !Number.isFinite(time) ||
+    new Date(time).toISOString() !== createdAt ||
+    !isUuid(id)
+  ) {
+    throw new Error('listJobs: invalid cursor');
   }
-
   return { createdAt, id };
 }
 

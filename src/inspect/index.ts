@@ -38,9 +38,15 @@ export const findJobsByCorrelationId = bounded(store.findJobsByCorrelationId, (i
   inspectInteger('findJobsByCorrelationId.limit', input.limit, MAX_INSPECT_PAGE_SIZE),
 );
 export const getJob = bounded(store.getJob);
-export const listJobs = bounded(store.listJobs, (input) =>
-  inspectInteger('listJobs.limit', input.limit, MAX_INSPECT_PAGE_SIZE),
-);
+export async function listJobs(
+  db: SqlRunner,
+  input: Parameters<typeof store.listJobs>[1] & InspectBound,
+) {
+  const { statementTimeoutMs, ...page } = input;
+  inspectInteger('listJobs.limit', page.limit, MAX_INSPECT_PAGE_SIZE);
+  const after = store.parseCursor(page.cursor);
+  return boundedRead(db, { statementTimeoutMs }, (tx) => store.listJobs(tx, page, after));
+}
 
 export { DEFAULT_INSPECT_STATEMENT_TIMEOUT_MS, type InspectBound } from './bounded';
 
