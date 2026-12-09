@@ -39,6 +39,7 @@ import { classifySafely, executeHandler } from './execute-handler';
 import { sanitizeErrorMessage, type MessageRedactor } from './sanitize-message';
 import { serializeError } from './serialize-error';
 import {
+  isNudgeId,
   isNudgeIds,
   MAX_IDS_PER_NUDGE,
   MAX_QUEUE_DELAY_SECONDS,
@@ -977,12 +978,19 @@ export function createRuntime(config: RuntimeConfig) {
   ) {
     const byLane = new Map<string, string[]>();
 
+    let invalidCount = 0;
     for (const job of jobs) {
+      if (!isNudgeId(job.id)) {
+        invalidCount++;
+        continue;
+      }
       const lane = job.kind === undefined ? 'default' : (registry.laneOf(job.kind) ?? 'default');
       const ids = byLane.get(lane) ?? [];
       ids.push(job.id);
       byLane.set(lane, ids);
     }
+
+    if (invalidCount > 0) emit({ type: 'nudge_invalid_ids', count: invalidCount });
 
     for (const [lane, ids] of byLane) {
       await nudgeLane(lane, ids, delaySeconds, via);

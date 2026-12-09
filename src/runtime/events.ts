@@ -69,6 +69,7 @@ export type OutboxEvent =
       attemptNo: number;
       claimLatencyMs: number;
     }
+  | { type: 'nudge_invalid_ids'; count: number }
   | { type: 'nudge_sent'; ids: string[]; lane: string; delaySeconds: number }
   | { type: 'nudge_failed'; ids: string[]; lane: string; error: SerializedError }
   | { type: 'nudge_skipped'; ids: string[]; lane: string; reason: 'no_queue' }

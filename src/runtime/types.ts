@@ -52,6 +52,9 @@ export const MAX_IDS_PER_NUDGE = 100;
 
 const UUID_TEXT_LENGTH = 36;
 
+export const isNudgeId = (id: unknown): id is string =>
+  typeof id === 'string' && id.length === UUID_TEXT_LENGTH && isUuid(id);
+
 /** The bounded wire envelope accepted by both queue decoding and targeted processing. */
 export function isNudgeIds(value: unknown): value is string[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_IDS_PER_NUDGE) {
@@ -61,7 +64,7 @@ export function isNudgeIds(value: unknown): value is string[] {
   for (let i = 0; i < value.length; i++) {
     const id = value[i];
 
-    if (typeof id !== 'string' || id.length !== UUID_TEXT_LENGTH || !isUuid(id)) {
+    if (!isNudgeId(id)) {
       return false;
     }
   }

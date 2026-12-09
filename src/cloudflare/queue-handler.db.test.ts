@@ -5,7 +5,6 @@ import { z } from 'zod';
 import { defineJob } from '../core/define-job';
 import { fail, ok, retry, type HandlerOutcome } from '../core/outcome';
 import { createOutbox, RUNTIME } from '../runtime/create-outbox';
-import { MAX_IDS_PER_NUDGE } from '../runtime/types';
 import {
   runawayCrash,
   jobRow,
@@ -16,12 +15,12 @@ import {
   SqlFaults,
   testClock,
 } from '../runtime/runtime-harness.test-support';
+import { MAX_IDS_PER_NUDGE } from '../runtime/types';
 import { testDrivers, type TestDriver } from '../test-support/drivers';
 import { decodeMessage } from './message-codec';
 import { createQueueHandler, messageRetryDelaySeconds, type QueueMessage } from './queue-handler';
 
-const nudgeId = (index = 0) =>
-  `0190b2a0-0000-7000-8000-${index.toString(16).padStart(12, '0')}`;
+const nudgeId = (index = 0) => `0190b2a0-0000-7000-8000-${index.toString(16).padStart(12, '0')}`;
 
 function message(body: unknown, attempts = 1) {
   const state: { acked: number; retried: { delaySeconds?: number }[] } = { acked: 0, retried: [] };
@@ -252,6 +251,16 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
       expect(t.calls).toEqual([]);
     });
 
+    it('delivers valid producer nudges when another id is malformed', async () => {
+      const t = setup();
+      const id = await t.enqueue();
+      await t.outbox.nudge(['malformed', id]);
+      expect(t.of('nudge_invalid_ids')).toEqual([{ type: 'nudge_invalid_ids', count: 1 }]);
+      expect(t.sent).toHaveLength(1);
+      await t.run(message(t.sent[0]!.message));
+      expect(t.calls).toEqual([id]);
+    });
+
     it('acks an oversized nudge without claims or continuation sends', async () => {
       const faults = new SqlFaults();
       const t = setup({ faults });
@@ -261,9 +270,7 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
       await t.run(m);
 
       expect(m.state).toEqual({ acked: 1, retried: [] });
-      expect(t.of('message_rejected')).toEqual([
-        expect.objectContaining({ reason: 'malformed' }),
-      ]);
+      expect(t.of('message_rejected')).toEqual([expect.objectContaining({ reason: 'malformed' })]);
       expect(faults.statements.some((statement) => statement.includes('req AS'))).toBe(false);
       expect(t.calls).toEqual([]);
       expect(t.sent).toEqual([]);
@@ -443,7 +450,7 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
     // port: nudge-bulk-jobs:48
     it('sends ids-only messages, chunked to stay far below the message size limit', async () => {
       const t = setup();
-      const ids = Array.from({ length: 205 }, (_, i) => `id-${i}`);
+      const ids = Array.from({ length: 205 }, (_, i) => nudgeId(i));
 
       await t.outbox.nudge(ids);
 
@@ -459,9 +466,9 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
       const t = setup();
       const runtime = t.outbox[RUNTIME];
 
-      await runtime.nudge(['a'], 200_000);
-      await runtime.nudge(['b'], -5);
-      await runtime.nudge(['c'], Number.NaN);
+      await runtime.nudge([nudgeId(0)], 200_000);
+      await runtime.nudge([nudgeId(1)], -5);
+      await runtime.nudge([nudgeId(2)], Number.NaN);
 
       expect(t.sent.map((s) => s.delaySeconds)).toEqual([86_400, undefined, undefined]);
     });
