@@ -77,7 +77,14 @@ export type OutboxEvent =
   | { type: 'continuation_sent'; lane: string }
   | { type: 'continuation_skipped'; lane: string; reason: 'no_queue' }
   | { type: 'continuation_failed'; lane: string; error: SerializedError }
-  | { type: 'message_received'; messageType: 'nudge' | 'drain'; ids: string[]; attempts: number }
+  | {
+      type: 'message_received';
+      messageType: 'nudge' | 'drain';
+      idCount: number;
+      /** A bounded sample, not the complete nudge envelope. */
+      ids: string[];
+      attempts: number;
+    }
   | { type: 'message_rejected'; reason: 'malformed' | 'unknown_version'; body: string }
   | {
       type: 'message_retried';

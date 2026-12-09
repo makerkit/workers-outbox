@@ -39,6 +39,7 @@ import { classifySafely, executeHandler } from './execute-handler';
 import { sanitizeErrorMessage, type MessageRedactor } from './sanitize-message';
 import { serializeError } from './serialize-error';
 import {
+  isNudgeIds,
   MAX_IDS_PER_NUDGE,
   MAX_QUEUE_DELAY_SECONDS,
   type Clock,
@@ -1089,15 +1090,18 @@ export function createRuntime(config: RuntimeConfig) {
     options: { deadlineAt?: number } = {},
   ) {
     const report = emptyReport();
+
+    if (!isNudgeIds(ids)) {
+      throw new Error(
+        `processNudge: ids must contain 1–${MAX_IDS_PER_NUDGE} UUIDs of 36 characters each`,
+      );
+    }
+
     const unique = [...new Set(ids)];
     const started = clock.nowMs();
     // The budget's own window, and never past the invocation's.
     const deadlineAt = Math.min(started + budget.deadlineMs, options.deadlineAt ?? Infinity);
     const laneCount = Math.min(config.lanes, unique.length);
-
-    if (unique.length === 0) {
-      return report;
-    }
 
     const renudge: string[] = [];
     // Reserved before the claim's await, so parallel lanes can't overshoot maxJobs.

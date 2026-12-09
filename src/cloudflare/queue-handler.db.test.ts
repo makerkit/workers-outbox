@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { defineJob } from '../core/define-job';
 import { fail, ok, retry, type HandlerOutcome } from '../core/outcome';
 import { createOutbox, RUNTIME } from '../runtime/create-outbox';
+import { MAX_IDS_PER_NUDGE } from '../runtime/types';
 import {
   runawayCrash,
   jobRow,
@@ -18,6 +19,9 @@ import {
 import { testDrivers, type TestDriver } from '../test-support/drivers';
 import { decodeMessage } from './message-codec';
 import { createQueueHandler, messageRetryDelaySeconds, type QueueMessage } from './queue-handler';
+
+const nudgeId = (index = 0) =>
+  `0190b2a0-0000-7000-8000-${index.toString(16).padStart(12, '0')}`;
 
 function message(body: unknown, attempts = 1) {
   const state: { acked: number; retried: { delaySeconds?: number }[] } = { acked: 0, retried: [] };
@@ -211,7 +215,13 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
       await t.run(message({ v: 1, type: 'nudge', ids: [id] }, 2));
 
       expect(t.of('message_received')).toEqual([
-        { type: 'message_received', messageType: 'nudge', ids: [id], attempts: 2 },
+        {
+          type: 'message_received',
+          messageType: 'nudge',
+          idCount: 1,
+          ids: [id],
+          attempts: 2,
+        },
       ]);
       expect(t.of('transition')[0]).toMatchObject({ trigger: 'nudge', kind: 'test.job' });
     });
@@ -240,6 +250,60 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
         'malformed',
       ]);
       expect(t.calls).toEqual([]);
+    });
+
+    it('acks an oversized nudge without claims or continuation sends', async () => {
+      const faults = new SqlFaults();
+      const t = setup({ faults });
+      const ids = Array.from({ length: MAX_IDS_PER_NUDGE + 1 }, (_, i) => nudgeId(i));
+      const m = message({ v: 1, type: 'nudge', ids });
+
+      await t.run(m);
+
+      expect(m.state).toEqual({ acked: 1, retried: [] });
+      expect(t.of('message_rejected')).toEqual([
+        expect.objectContaining({ reason: 'malformed' }),
+      ]);
+      expect(faults.statements.some((statement) => statement.includes('req AS'))).toBe(false);
+      expect(t.calls).toEqual([]);
+      expect(t.sent).toEqual([]);
+    });
+
+    it('accepts 100 UUIDs while logging only a bounded sample', async () => {
+      const t = setup();
+      const id = await t.enqueue();
+      const ids = Array.from({ length: MAX_IDS_PER_NUDGE }, () => id);
+      const m = message({ v: 1, type: 'nudge', ids });
+
+      await t.run(m);
+
+      expect(m.state).toEqual({ acked: 1, retried: [] });
+      expect(t.calls).toEqual([id]);
+      expect(t.of('message_received')).toEqual([
+        {
+          type: 'message_received',
+          messageType: 'nudge',
+          idCount: MAX_IDS_PER_NUDGE,
+          ids: ids.slice(0, 5),
+          attempts: 1,
+        },
+      ]);
+    });
+
+    it('rejects invalid direct runtime nudges before claims or continuations', async () => {
+      const faults = new SqlFaults();
+      const t = setup({ faults });
+      const oversized = Array.from({ length: MAX_IDS_PER_NUDGE + 1 }, (_, i) => nudgeId(i));
+
+      await expect(
+        t.outbox[RUNTIME].processNudge(oversized, { maxJobs: 1, deadlineMs: 60_000 }),
+      ).rejects.toThrow(/1–100 UUIDs/);
+      await expect(
+        t.outbox[RUNTIME].processNudge(['not-a-uuid'], { maxJobs: 1, deadlineMs: 60_000 }),
+      ).rejects.toThrow(/1–100 UUIDs/);
+
+      expect(faults.statements.some((statement) => statement.includes('req AS'))).toBe(false);
+      expect(t.sent).toEqual([]);
     });
   });
 
@@ -406,9 +470,11 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
   describe('message codec', () => {
     // port: nudge-bulk-jobs:75
     it('round-trips nudge and drain messages with only their defined fields', () => {
-      expect(decodeMessage({ v: 1, type: 'nudge', ids: ['a'], extra: 'dropped' })).toEqual({
+      const id = nudgeId();
+
+      expect(decodeMessage({ v: 1, type: 'nudge', ids: [id], extra: 'dropped' })).toEqual({
         ok: true,
-        message: { v: 1, type: 'nudge', ids: ['a'] },
+        message: { v: 1, type: 'nudge', ids: [id] },
       });
       expect(
         decodeMessage(JSON.parse(JSON.stringify({ v: 1, type: 'drain', lane: 'bulk' }))),
@@ -420,6 +486,22 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
         ok: false,
         reason: 'malformed',
       });
+    });
+
+    it('rejects oversized, non-UUID, and overlong nudge ids', () => {
+      const invalid = [
+        Array.from({ length: MAX_IDS_PER_NUDGE + 1 }, (_, i) => nudgeId(i)),
+        ['not-a-uuid'],
+        [`${nudgeId()}0`],
+        Array<string>(1),
+      ];
+
+      for (const ids of invalid) {
+        expect(decodeMessage({ v: 1, type: 'nudge', ids })).toMatchObject({
+          ok: false,
+          reason: 'malformed',
+        });
+      }
     });
   });
 });

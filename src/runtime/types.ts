@@ -1,5 +1,7 @@
 import type { SqlRunner } from '../drizzle/catalog';
 
+import { isUuid } from '../core/uuid';
+
 export interface OutboxDb extends SqlRunner {
   transaction<T>(fn: (tx: OutboxDb) => Promise<T>): Promise<T>;
 }
@@ -47,3 +49,22 @@ export const systemClock: Clock = {
 export const MAX_QUEUE_DELAY_SECONDS = 86_400;
 
 export const MAX_IDS_PER_NUDGE = 100;
+
+const UUID_TEXT_LENGTH = 36;
+
+/** The bounded wire envelope accepted by both queue decoding and targeted processing. */
+export function isNudgeIds(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_IDS_PER_NUDGE) {
+    return false;
+  }
+
+  for (let i = 0; i < value.length; i++) {
+    const id = value[i];
+
+    if (typeof id !== 'string' || id.length !== UUID_TEXT_LENGTH || !isUuid(id)) {
+      return false;
+    }
+  }
+
+  return true;
+}
