@@ -1105,7 +1105,7 @@ export function createRuntime(config: RuntimeConfig) {
       );
     }
 
-    const unique = [...new Set(ids)];
+    const unique = [...new Set(ids.map((id) => id.toLowerCase()))];
     const started = clock.nowMs();
     // The budget's own window, and never past the invocation's.
     const deadlineAt = Math.min(started + budget.deadlineMs, options.deadlineAt ?? Infinity);

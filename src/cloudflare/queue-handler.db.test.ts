@@ -17,7 +17,7 @@ import {
 } from '../runtime/runtime-harness.test-support';
 import { MAX_IDS_PER_NUDGE } from '../runtime/types';
 import { testDrivers, type TestDriver } from '../test-support/drivers';
-import { decodeMessage } from './message-codec';
+import { decodeMessage, previewBody } from './message-codec';
 import { createQueueHandler, messageRetryDelaySeconds, type QueueMessage } from './queue-handler';
 
 const nudgeId = (index = 0) => `0190b2a0-0000-7000-8000-${index.toString(16).padStart(12, '0')}`;
@@ -249,6 +249,13 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
         'malformed',
       ]);
       expect(t.calls).toEqual([]);
+    });
+
+    it('treats case variants of a UUID as one targeted lookup', async () => {
+      const t = setup();
+      const id = '0190b2a0-0000-7000-8000-00000000000a';
+      await t.run(message({ v: 1, type: 'nudge', ids: [id.toUpperCase(), id] }));
+      expect(t.of('nudge_miss')).toEqual([{ type: 'nudge_miss', jobId: id, result: 'not_found' }]);
     });
 
     it('delivers valid producer nudges when another id is malformed', async () => {
@@ -493,6 +500,21 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
         ok: false,
         reason: 'malformed',
       });
+    });
+
+    it('keeps diagnostic samples bounded without serializing unrelated fields', () => {
+      const id = nudgeId();
+      const body = {
+        v: 1,
+        type: 'nudge',
+        ids: [id],
+        extra: {
+          toJSON() {
+            throw new Error('unexpected traversal');
+          },
+        },
+      };
+      expect(JSON.parse(previewBody(body))).toEqual({ v: 1, type: 'nudge', ids: [id], idCount: 1 });
     });
 
     it('rejects oversized, non-UUID, and overlong nudge ids', () => {
