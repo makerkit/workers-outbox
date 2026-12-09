@@ -133,6 +133,28 @@ describe.skipIf(pgUrls().length === 0).each(pgSuiteDrivers())(
       });
     });
 
+    it('keeps a bound savepoint decorator and restores its borrowed session', async () => {
+      const db = drizzle({ client: driver.pool });
+      await db.transaction(async (outer) => {
+        const getClient = (tx: SqlRunner) =>
+          (tx as unknown as { _: { session: { client: object } } })._.session.client;
+        const client = getClient(outer);
+        const original = outer.transaction.bind(outer);
+        let calls = 0;
+        outer.transaction = (work) => {
+          calls++;
+          return original(work);
+        };
+        await boundedRead(outer, {}, async (inner) => {
+          expect(isGuardedPgClient(getClient(inner))).toBe(true);
+          await timeoutOf(inner);
+        });
+        expect(calls).toBe(1);
+        expect(getClient(outer)).toBe(client);
+        expect(await timeoutOf(outer)).toBe('0');
+      });
+    });
+
     it('reuses a healthy checkout after a successful bounded read', async () => {
       const pool = new Pool({ ...driver.pool.options, max: 1, connectionTimeoutMillis: 500 });
       const db = drizzle({ client: pool });

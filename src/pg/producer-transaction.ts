@@ -102,27 +102,61 @@ async function routedTransaction<Tx, R>(
   }
 }
 
-// A custom adapter may expose only transaction(fn). If it supplies a node-pg transaction,
-// protect the session it handed us. The adapter owns its original checkout and release.
-async function delegatedTransaction<Tx, R>(db: Transactional<Tx>, work: Work<Tx, R>) {
+// A bound savepoint or an opaque adapter can close over the real session. Its
+// checkout already belongs to the caller. Keep the guard installed through cleanup,
+// including when two decorators share that session and finish in a different order.
+interface BorrowedGuard {
+  users: number;
+  restore(): void;
+}
+const borrowedGuards = new WeakMap<object, BorrowedGuard>();
+
+function borrowGuard<Tx>(session: PgSession<Tx>) {
+  let guard = borrowedGuards.get(session);
+  if (!guard) {
+    const client = session.client;
+    if ('totalCount' in client || isGuardedPgClient(client)) return;
+    let ending: Promise<void> | undefined;
+    const discard = () => (ending ??= client.end());
+    const onError = () => {
+      void discard().catch(() => undefined);
+    };
+    const guarded = guardPgClient(client, discard);
+    session.client = guarded;
+    client.on('error', onError);
+    guard = {
+      users: 0,
+      restore() {
+        client.off('error', onError);
+        if (session.client === guarded) session.client = client;
+        borrowedGuards.delete(session);
+      },
+    };
+    borrowedGuards.set(session, guard);
+  }
+  const active = guard;
+  active.users++;
+  return () => {
+    if (--active.users === 0) active.restore();
+  };
+}
+
+// Opaque adapters retain responsibility for checkout errors before they expose a session.
+async function delegatedTransaction<Tx, R>(
+  db: Transactional<Tx>,
+  work: Work<Tx, R>,
+  known?: PgSession<Tx>,
+) {
   const cleanups: Array<() => void> = [];
+  const retain = (session?: PgSession<Tx>) => {
+    const release = session && borrowGuard(session);
+    if (release) cleanups.push(release);
+  };
   try {
+    retain(known);
     return await db.transaction((tx) => {
       const session = pgSession<Tx>(tx);
-      const client = session?.client;
-      if (session && client && !('totalCount' in client) && !isGuardedPgClient(client)) {
-        let ending: Promise<void> | undefined;
-        const discard = () => (ending ??= client.end());
-        const onError = () => {
-          void discard().catch(() => undefined);
-        };
-        client.on('error', onError);
-        session.client = guardPgClient(client, discard);
-        cleanups.push(() => {
-          client.off('error', onError);
-          session.client = client;
-        });
-      }
+      if (session !== known) retain(session);
       return work(tx);
     });
   } finally {
@@ -149,6 +183,7 @@ export function hasStockTransaction(db: object) {
 export function producerTransaction<Tx, R>(db: Transactional<Tx>, work: Work<Tx, R>): Promise<R> {
   const session = pgSession<Tx>(db);
   if (!session) return delegatedTransaction(db, work);
+  if (borrowedGuards.has(session)) return delegatedTransaction(db, work, session);
   if (typeof session.client?.query !== 'function' || isGuardedPgClient(session.client))
     return db.transaction(work);
   // A node-pg transaction starts its savepoint through this.session directly.
@@ -164,7 +199,9 @@ export function producerTransaction<Tx, R>(db: Transactional<Tx>, work: Work<Tx,
     });
   }
 
-  return hasStockTransaction(db)
-    ? withGuardedSession(session, (scoped) => scoped.transaction(work))
-    : routedTransaction(db, session, work);
+  if (hasStockTransaction(db)) {
+    return withGuardedSession(session, (scoped) => scoped.transaction(work));
+  }
+  if (!('totalCount' in session.client)) return delegatedTransaction(db, work, session);
+  return routedTransaction(db, session, work);
 }
