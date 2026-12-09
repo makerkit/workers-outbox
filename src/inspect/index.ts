@@ -21,6 +21,11 @@ export const listJobs = bounded(store.listJobs);
 
 export { DEFAULT_INSPECT_STATEMENT_TIMEOUT_MS, type InspectBound } from './bounded';
 export {
+  MAX_INSPECT_AGGREGATE_ROWS,
+  MAX_INSPECT_PAGE_SIZE,
+  MAX_INSPECT_WINDOW_MS,
+} from '../store/outbox-store';
+export {
   DEFAULT_BACKLOG_AGED_MS,
   DEFAULT_BACKLOG_THRESHOLDS,
   evaluateBacklog,

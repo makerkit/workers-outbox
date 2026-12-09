@@ -12,7 +12,7 @@ export const DEFAULT_INSPECT_STATEMENT_TIMEOUT_MS = 30_000;
 const MAX_STATEMENT_TIMEOUT_MS = 2_147_483_647;
 
 export interface InspectBound {
-  /** Per-statement bound for this read. Default 30 s; `0` leaves the session's own setting. */
+  /** Per-statement bound for this read. Default 30 s; `0` explicitly uses the session setting. */
   statementTimeoutMs?: number | undefined;
 }
 
@@ -26,7 +26,7 @@ const canTransact = (db: SqlRunner): db is Transactional =>
 /**
  * Runs `read` in its own transaction (a savepoint inside the caller's) with a transaction-local
  * `statement_timeout`, restored before returning, so nothing leaks into a caller's transaction or,
- * on Hyperdrive, into another client's session. A runner without `transaction` runs unbounded.
+ * on Hyperdrive, into another client's session. A nonzero timeout requires transaction support.
  */
 export async function boundedRead<T>(
   db: SqlRunner,
@@ -41,8 +41,14 @@ export async function boundedRead<T>(
     );
   }
 
-  if (timeoutMs === 0 || !canTransact(db)) {
+  if (timeoutMs === 0) {
     return read(db);
+  }
+
+  if (!canTransact(db)) {
+    throw new Error(
+      'inspect: a nonzero statementTimeoutMs requires a runner with transaction() support',
+    );
   }
 
   return db.transaction(async (tx) => {

@@ -85,6 +85,11 @@ export type TenantScope = string | null | undefined;
 export const DEFAULT_SUCCEEDED_RETENTION_MS = 7 * 86_400_000;
 export const DEFAULT_TERMINAL_RETENTION_MS = 90 * 86_400_000;
 
+/** Hard result and scan bounds for caller-facing inspection APIs. */
+export const MAX_INSPECT_PAGE_SIZE = 1_000;
+export const MAX_INSPECT_AGGREGATE_ROWS = 1_000;
+export const MAX_INSPECT_WINDOW_MS = 90 * 86_400_000;
+
 const MAX_MESSAGE_LENGTH = 2_000;
 
 const MAX_NUDGE_ERROR_LENGTH = 500;
@@ -118,6 +123,14 @@ const tenantClause = (column: SQL, tenantKey: TenantScope) => {
 const epochMs = (column: SQL) => sql`(EXTRACT(EPOCH FROM ${column}) * 1000)::float8`;
 
 const toDate = (value: number | null) => (value === null ? null : new Date(value));
+
+const inspectInteger = (name: string, value: number, max: number) => {
+  if (!Number.isInteger(value) || value < 0 || value > max) {
+    throw new Error(`inspect: ${name} must be an integer in [0, ${max}], got ${value}`);
+  }
+
+  return value;
+};
 
 const kindsTable = (kinds: readonly KindFilter[]) =>
   sql`jsonb_to_recordset(${jsonb(kinds.map((k) => ({ kind: k.kind, lease_ms: k.leaseMs, fits: k.fits })))}) AS k(kind text, lease_ms bigint, fits boolean)`;
@@ -705,6 +718,7 @@ export async function listJobs(
   db: SqlRunner,
   input: JobFilter & { limit: number; cursor?: string | null; order?: 'asc' | 'desc' },
 ) {
+  const limit = inspectInteger('listJobs.limit', input.limit, MAX_INSPECT_PAGE_SIZE);
   const after = input.cursor ? parseCursor(input.cursor) : null;
   const descending = input.order === 'desc';
   const comparison = descending ? sql`<` : sql`>`;
@@ -719,10 +733,10 @@ export async function listJobs(
         FROM "outbox"."job" j
         WHERE ${jobFilter(input)}${afterClause}
         ORDER BY j.created_at ${direction}, j.id ${direction}
-        LIMIT ${Math.max(0, input.limit) + 1}`,
+        LIMIT ${limit + 1}`,
   );
 
-  const page = rows.slice(0, Math.max(0, input.limit)).map(toJobSummary);
+  const page = rows.slice(0, limit).map(toJobSummary);
   const last = page.at(-1);
 
   return {
@@ -761,6 +775,16 @@ export async function aggregateAttemptOutcomes(
     code?: string;
   },
 ) {
+  const windowMs = inspectInteger(
+    'aggregateAttemptOutcomes.windowMs',
+    input.windowMs,
+    MAX_INSPECT_WINDOW_MS,
+  );
+  const maxRows = inspectInteger(
+    'aggregateAttemptOutcomes.maxRows',
+    input.maxRows,
+    MAX_INSPECT_AGGREGATE_ROWS,
+  );
   const filters = sql.join(
     [
       input.kinds ? sql` AND j.kind = ANY(${textArray(input.kinds)})` : sql``,
@@ -770,12 +794,11 @@ export async function aggregateAttemptOutcomes(
     ],
     sql``,
   );
-  const maxRows = Math.max(0, input.maxRows);
 
   const rows = await queryRows<{ cutoff_ms: number; groups: AttemptOutcomeGroupRow[] }>(
     db,
     sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t),
-        w AS (SELECT (SELECT t FROM clock) - ${ms(input.windowMs)} AS cutoff),
+        w AS (SELECT (SELECT t FROM clock) - ${ms(windowMs)} AS cutoff),
         g AS (
           SELECT j.kind, j.tenant_key, a.outcome, a.code, count(*)::int AS count
           FROM "outbox"."attempt" a
@@ -1038,13 +1061,18 @@ export async function findJobsByCorrelationId(
   db: SqlRunner,
   input: { correlationId: string; limit: number; tenantKey?: TenantScope },
 ) {
+  const limit = inspectInteger(
+    'findJobsByCorrelationId.limit',
+    input.limit,
+    MAX_INSPECT_PAGE_SIZE,
+  );
   const rows = await queryRows<JobSummaryRow>(
     db,
     sql`SELECT ${jobSummaryColumns}
         FROM "outbox"."job" j
         WHERE j.correlation_id = ${input.correlationId}${tenantClause(sql`j.tenant_key`, input.tenantKey)}
         ORDER BY j.created_at DESC, j.id DESC
-        LIMIT ${Math.max(0, input.limit)}`,
+        LIMIT ${limit}`,
   );
 
   return rows.map(toJobSummary);
