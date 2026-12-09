@@ -111,7 +111,7 @@ async function verifyTurnstile(
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: form,
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(5_000),
     });
 

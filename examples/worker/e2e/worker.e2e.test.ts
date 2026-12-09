@@ -66,6 +66,11 @@ function mailStub() {
     req.on('end', () => {
       if (req.url === '/turnstile/v0/siteverify') {
         const form = new URLSearchParams(body);
+        if (form.get('response') === 'redirected') {
+          res.writeHead(307, { location: '/unexpected-siteverify-redirect' });
+          res.end();
+          return;
+        }
         const unavailable = form.get('response') === 'unavailable';
         const success =
           form.get('secret') === 'test' && form.get('response')?.startsWith('turnstile:');
@@ -82,6 +87,11 @@ function mailStub() {
         return;
       }
 
+      if (req.url === '/unexpected-siteverify-redirect') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ success: true, action: 'signup', hostname: '127.0.0.1' }));
+        return;
+      }
       const { to, subject } = JSON.parse(body) as { to: string; subject: string };
       requests.push({
         idempotencyKey: req.headers['idempotency-key'] as string | undefined,
@@ -416,7 +426,7 @@ describe.skipIf(!wrangler)('example Worker under wrangler dev', () => {
     });
 
     it('reports a Turnstile service failure as unavailable', async () => {
-      for (const token of ['unavailable', 'malformed-response']) {
+      for (const token of ['unavailable', 'malformed-response', 'redirected']) {
         const res = await signup('unavailable@example.com', { token });
         expect(res.status).toBe(503);
       }
