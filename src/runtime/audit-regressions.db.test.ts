@@ -308,6 +308,60 @@ describe('F2: the stored payload is parsed exactly once', () => {
     }
   });
 
+  it('preserves the original wire payload even when its schema normalizes in place', async () => {
+    const job = defineJob({
+      kind: 'audit.mutating-schema',
+      timeoutMs: 1000,
+      payload: z.preprocess(
+        (input) => {
+          const value = input as { label: string };
+          value.label += '!';
+          return value;
+        },
+        z.object({ label: z.string() }),
+      ),
+      handle: async () => ok(),
+    });
+    const outbox = createOutbox({ jobs: [job], connect: laneConnector(driver).connect });
+    const metadata = { label: 'original' };
+    const pending = outbox.enqueue(driver.db, job, {
+      payload: { label: 'hello' },
+      dedupeKey: 'mutating-schema',
+      metadata,
+    });
+    metadata.label = 'later';
+    expect(await pending).toMatchObject({ status: 'created' });
+    expect(
+      await driver.db.execute(
+        sql`SELECT payload,metadata FROM "outbox"."job" WHERE dedupe_key = 'mutating-schema'`,
+      ),
+    ).toMatchObject({ rows: [{ payload: { label: 'hello' }, metadata: { label: 'original' } }] });
+  });
+
+  it('refuses JSONB-incompatible text while preserving literal escape text', async () => {
+    const job = defineJob({
+      kind: 'audit.jsonb-text',
+      timeoutMs: 1000,
+      payload: z.string(),
+      handle: async () => ok(),
+    });
+    const outbox = createOutbox({ jobs: [job], connect: laneConnector(driver).connect });
+    await driver.db.transaction(async (tx) => {
+      for (const label of ['\u0000', '\ud800']) {
+        expect(
+          await outbox.enqueue(tx, job, { payload: 'ok', dedupeKey: 'text', metadata: { label } }),
+        ).toMatchObject({ status: 'invalid_payload' });
+      }
+      expect(
+        await outbox.enqueue(tx, job, {
+          payload: 'ok',
+          dedupeKey: 'text',
+          metadata: { label: '\\u0000' },
+        }),
+      ).toMatchObject({ status: 'created' });
+    });
+  });
+
   it('stores an independent JSON snapshot of accepted metadata', async () => {
     let received: Readonly<Record<string, unknown>> | undefined;
     const job = defineJob({

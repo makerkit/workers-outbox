@@ -290,10 +290,11 @@ export function createOutbox<const J extends readonly AnyJob[]>(
 
     const result = await producerTransaction(db, (tx) =>
       work(tx, async (job, request) => {
+        const requestedDelay = request.delayMs;
         const enqueued = await outbox.enqueue(tx, job, request);
 
         if (enqueued.status === 'created') {
-          const delayMs = Number.isFinite(request.delayMs) ? Math.max(0, request.delayMs!) : 0;
+          const delayMs = Number.isFinite(requestedDelay) ? Math.max(0, requestedDelay!) : 0;
 
           // Rounded up: an early nudge misses, a late one by under a second is harmless.
           const delaySeconds = Math.ceil(delayMs / 1_000);
@@ -349,17 +350,25 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         );
       }
 
-      if (request.tenantKey === '') {
+      const {
+        tenantKey,
+        dedupeKey,
+        correlationId,
+        delayMs,
+        payload,
+        metadata: inputMetadata,
+      } = request;
+      if (tenantKey === '') {
         throw new Error('outbox.enqueue: tenantKey must be non-empty, or null for no tenant');
       }
 
-      if (request.dedupeKey.length === 0 || request.dedupeKey.length > MAX_DEDUPE_KEY_LENGTH) {
+      if (dedupeKey.length === 0 || dedupeKey.length > MAX_DEDUPE_KEY_LENGTH) {
         throw new Error(`outbox.enqueue: dedupeKey must be 1–${MAX_DEDUPE_KEY_LENGTH} characters`);
       }
 
       // Persist canonical JSON snapshots of caller input; execution parses payload once
       // (transforms run once), and later caller mutation cannot change durable metadata.
-      const wire = toWire(request.payload, maxPayloadBytes, 'payload', 'maxPayloadBytes');
+      const wire = toWire(payload, maxPayloadBytes, 'payload', 'maxPayloadBytes');
 
       if (!wire.ok) {
         return refused(job.kind, {
@@ -368,18 +377,18 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         });
       }
 
-      const validated = await job.payload['~standard'].validate(wire.value);
-
-      if (validated.issues) {
-        return refused(job.kind, { status: 'invalid_payload', issues: validated.issues });
-      }
-
       const metadata = toWire(
-        request.metadata ?? {},
+        inputMetadata ?? {},
         maxMetadataBytes,
         'metadata',
         'maxMetadataBytes',
       );
+
+      const validated = await job.payload['~standard'].validate(JSON.parse(wire.json) as unknown);
+
+      if (validated.issues) {
+        return refused(job.kind, { status: 'invalid_payload', issues: validated.issues });
+      }
 
       if (!metadata.ok) {
         return refused(job.kind, {
@@ -388,7 +397,8 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         });
       }
 
-      if (!isRecord(metadata.value)) {
+      // toWire returns JSON.stringify output, so the first character identifies its root.
+      if (!metadata.json.startsWith('{')) {
         return refused(job.kind, {
           status: 'invalid_payload',
           issues: [{ message: 'metadata must serialize to a JSON object' }],
@@ -406,12 +416,11 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         {
           id,
           kind: job.kind,
-          dedupeKey: request.dedupeKey,
-          payload: wire.value,
-          tenantKey: request.tenantKey ?? null,
-          correlationId: request.correlationId ?? null,
-          metadata: metadata.value,
-          delayMs: Math.max(0, request.delayMs ?? 0),
+          dedupeKey,
+          wire: { payload: wire.json, metadata: metadata.json },
+          tenantKey: tenantKey ?? null,
+          correlationId: correlationId ?? null,
+          delayMs: Math.max(0, delayMs ?? 0),
           minVersionMs: version?.mineMs ?? null,
         },
         clock.dbNow(),
@@ -657,7 +666,7 @@ function toWire(
   maxBytes: number,
   field: 'payload' | 'metadata',
   maxBytesOption: 'maxPayloadBytes' | 'maxMetadataBytes',
-): { ok: true; value: unknown } | { ok: false; message: string } {
+): { ok: true; json: string } | { ok: false; message: string } {
   try {
     const json = JSON.stringify(value);
 
@@ -675,7 +684,15 @@ function toWire(
       };
     }
 
-    return { ok: true, value: JSON.parse(json) as unknown };
+    // JSON.stringify escapes lone surrogates and NUL. PostgreSQL JSONB cannot store
+    // these escapes. Skip escaped backslashes so literal escape text stays valid.
+    if (json.includes('\\u')) {
+      for (const match of json.matchAll(/\\(?:\\|u(?:0000|d[89a-f][0-9a-f]{2}))/gi)) {
+        if (match[0].length === 6)
+          return { ok: false, message: `${field} contains text PostgreSQL JSONB cannot store` };
+      }
+    }
+    return { ok: true, json };
   } catch (error) {
     return {
       ok: false,
@@ -683,6 +700,3 @@ function toWire(
     };
   }
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
