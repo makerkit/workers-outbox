@@ -15,6 +15,8 @@ export type { AttemptOutcome, AttemptTrigger, JobStatus } from './core/status';
 export {
   createOutbox,
   EnqueueRefusedError,
+  MAX_BULK_CANCEL_REASON_LENGTH,
+  MAX_BULK_OPERATION_IDS,
   type AcceptedEnqueueResult,
   type DepsOf,
   type RefusedEnqueueResult,
