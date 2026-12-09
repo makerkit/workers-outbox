@@ -20,8 +20,15 @@ type Transactional = SqlRunner & {
   transaction<T>(fn: (tx: SqlRunner) => Promise<T>): Promise<T>;
 };
 
-const canTransact = (db: SqlRunner): db is Transactional =>
-  typeof (db as Partial<Transactional>).transaction === 'function';
+function requiresTransaction(db: SqlRunner, timeoutMs: number): db is Transactional {
+  if (timeoutMs === 0) return false;
+  if (typeof (db as Partial<Transactional>).transaction !== 'function') {
+    throw new Error(
+      'inspect: a nonzero statementTimeoutMs requires a runner with transaction() support',
+    );
+  }
+  return true;
+}
 
 /**
  * Runs `read` in its own transaction (a savepoint inside the caller's) with a transaction-local
@@ -41,14 +48,8 @@ export async function boundedRead<T>(
     );
   }
 
-  if (timeoutMs === 0) {
+  if (!requiresTransaction(db, timeoutMs)) {
     return read(db);
-  }
-
-  if (!canTransact(db)) {
-    throw new Error(
-      'inspect: a nonzero statementTimeoutMs requires a runner with transaction() support',
-    );
   }
 
   return db.transaction(async (tx) => {

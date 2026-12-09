@@ -1,31 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SqlRunner } from '../drizzle/catalog';
-import {
-  aggregateAttemptOutcomes,
-  findJobsByCorrelationId,
-  listJobs,
-} from '../store/outbox-store';
-import { boundedRead } from './bounded';
-import {
-  MAX_INSPECT_AGGREGATE_ROWS,
-  MAX_INSPECT_PAGE_SIZE,
-  MAX_INSPECT_WINDOW_MS,
-} from './index';
 
-const noQueryRunner: SqlRunner = {
+import { boundedRead } from './bounded';
+import { aggregateAttemptOutcomes, findJobsByCorrelationId, listJobs } from './index';
+import { MAX_INSPECT_AGGREGATE_ROWS, MAX_INSPECT_PAGE_SIZE, MAX_INSPECT_WINDOW_MS } from './index';
+
+const noQueryRunner = {
+  transaction: async () => {
+    throw new Error('validation must run before acquiring a checkout');
+  },
   execute: async () => {
     throw new Error('validation must run before querying');
   },
 };
 
-const invalidValues = (max: number) => [
-  -1,
-  0.5,
-  Number.NaN,
-  Number.POSITIVE_INFINITY,
-  max + 1,
-];
+const invalidValues = (max: number) => [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, max + 1];
 
 describe('inspection security bounds', () => {
   it('rejects invalid list and correlation limits before querying', async () => {
@@ -58,17 +48,23 @@ describe('inspection security bounds', () => {
     };
 
     await expect(
-      listJobs(emptyRows, { tenantKey: 'org-1', limit: MAX_INSPECT_PAGE_SIZE }),
+      listJobs(emptyRows, {
+        tenantKey: 'org-1',
+        limit: MAX_INSPECT_PAGE_SIZE,
+        statementTimeoutMs: 0,
+      }),
     ).resolves.toEqual({ jobs: [], nextCursor: null });
     await expect(
       findJobsByCorrelationId(emptyRows, {
         correlationId: 'request-1',
         tenantKey: 'org-1',
         limit: MAX_INSPECT_PAGE_SIZE,
+        statementTimeoutMs: 0,
       }),
     ).resolves.toEqual([]);
     await expect(
       aggregateAttemptOutcomes(emptyAggregate, {
+        statementTimeoutMs: 0,
         windowMs: MAX_INSPECT_WINDOW_MS,
         maxRows: MAX_INSPECT_AGGREGATE_ROWS,
         now: null,
