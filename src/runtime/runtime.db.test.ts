@@ -822,6 +822,23 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
   });
 
   describe('operator actions', () => {
+    it('uses the tenant selected when the operation starts', async () => {
+      const t = setup();
+      const job = await t.outbox.enqueue(driver.db, t.job, {
+        payload: { n: 1 },
+        dedupeKey: 'scope-snapshot',
+        tenantKey: 'first',
+      });
+      if (job.status !== 'created') throw new Error('expected a new job');
+      const scope = { tenantKey: 'first' };
+      const cancellation = t.outbox.cancelMany([job.id], 'operator', scope);
+      scope.tenantKey = 'second';
+      expect(await cancellation).toEqual({ [job.id]: 'cancelled' });
+      const replay = t.outbox.replayMany([job.id], scope);
+      scope.tenantKey = 'first';
+      expect(await replay).toEqual({ [job.id]: 'not_found' });
+    });
+
     it('rejects oversized bulk requests before opening a connection', async () => {
       const t = setup();
       const oversized = Array<string>(MAX_BULK_OPERATION_IDS + 1).fill('not-a-uuid');
