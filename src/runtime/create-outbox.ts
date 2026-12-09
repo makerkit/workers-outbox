@@ -76,6 +76,12 @@ export interface OutboxBaseOptions<J extends readonly AnyJob[]> {
    * object storage (e.g. R2) and enqueue its key. Default 256 KiB.
    */
   maxPayloadBytes?: number;
+  /**
+   * Largest metadata `enqueue` accepts, in UTF-8 bytes of its JSON form; a bigger or non-JSON
+   * value returns `invalid_payload`. Metadata is durable and read with claims and inspection, so
+   * keep it small and put large data in object storage. Default 256 KiB.
+   */
+  maxMetadataBytes?: number;
   /** Runs in the settle transaction before the job row write; commits only if the transition applies. */
   onTransition?: TransitionHook;
   events?: EventSink;
@@ -165,6 +171,8 @@ const MAX_DEDUPE_KEY_LENGTH = 512;
 
 export const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
 
+export const DEFAULT_MAX_METADATA_BYTES = 256 * 1024;
+
 const MAX_ERASE_BATCH = 10_000;
 
 export function createOutbox<const J extends readonly AnyJob[]>(
@@ -233,6 +241,14 @@ export function createOutbox<const J extends readonly AnyJob[]>(
   if (!Number.isInteger(maxPayloadBytes) || maxPayloadBytes < 1) {
     throw new Error(
       `createOutbox: maxPayloadBytes must be a positive integer, got ${maxPayloadBytes}`,
+    );
+  }
+
+  const maxMetadataBytes = options.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES;
+
+  if (!Number.isInteger(maxMetadataBytes) || maxMetadataBytes < 1) {
+    throw new Error(
+      `createOutbox: maxMetadataBytes must be a positive integer, got ${maxMetadataBytes}`,
     );
   }
 
@@ -341,8 +357,9 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         throw new Error(`outbox.enqueue: dedupeKey must be 1–${MAX_DEDUPE_KEY_LENGTH} characters`);
       }
 
-      // Persist the JSON form of the *input*; execution parses it once (transforms run once).
-      const wire = toWire(request.payload, maxPayloadBytes);
+      // Persist canonical JSON snapshots of caller input; execution parses payload once
+      // (transforms run once), and later caller mutation cannot change durable metadata.
+      const wire = toWire(request.payload, maxPayloadBytes, 'payload', 'maxPayloadBytes');
 
       if (!wire.ok) {
         return refused(job.kind, {
@@ -355,6 +372,27 @@ export function createOutbox<const J extends readonly AnyJob[]>(
 
       if (validated.issues) {
         return refused(job.kind, { status: 'invalid_payload', issues: validated.issues });
+      }
+
+      const metadata = toWire(
+        request.metadata ?? {},
+        maxMetadataBytes,
+        'metadata',
+        'maxMetadataBytes',
+      );
+
+      if (!metadata.ok) {
+        return refused(job.kind, {
+          status: 'invalid_payload',
+          issues: [{ message: metadata.message }],
+        });
+      }
+
+      if (!isRecord(metadata.value)) {
+        return refused(job.kind, {
+          status: 'invalid_payload',
+          issues: [{ message: 'metadata must serialize to a JSON object' }],
+        });
       }
 
       const id = generateId();
@@ -372,7 +410,7 @@ export function createOutbox<const J extends readonly AnyJob[]>(
           payload: wire.value,
           tenantKey: request.tenantKey ?? null,
           correlationId: request.correlationId ?? null,
-          metadata: request.metadata ?? {},
+          metadata: metadata.value,
           delayMs: Math.max(0, request.delayMs ?? 0),
           minVersionMs: version?.mineMs ?? null,
         },
@@ -615,14 +653,16 @@ const tenantScope = (scope: TenantScope) =>
 const utf8 = new TextEncoder();
 
 function toWire(
-  payload: unknown,
+  value: unknown,
   maxBytes: number,
+  field: 'payload' | 'metadata',
+  maxBytesOption: 'maxPayloadBytes' | 'maxMetadataBytes',
 ): { ok: true; value: unknown } | { ok: false; message: string } {
   try {
-    const json = JSON.stringify(payload);
+    const json = JSON.stringify(value);
 
     if (json === undefined) {
-      return { ok: false, message: 'payload is not JSON-serializable' };
+      return { ok: false, message: `${field} is not JSON-serializable` };
     }
 
     // Cheap bound first: a UTF-8 string is at most 3 bytes per UTF-16 code unit.
@@ -631,7 +671,7 @@ function toWire(
     if (bytes > maxBytes) {
       return {
         ok: false,
-        message: `payload is ${bytes} bytes as JSON, over maxPayloadBytes (${maxBytes}); store it elsewhere and enqueue a reference`,
+        message: `${field} is ${bytes} bytes as JSON, over ${maxBytesOption} (${maxBytes}); store it elsewhere and enqueue a reference`,
       };
     }
 
@@ -639,7 +679,10 @@ function toWire(
   } catch (error) {
     return {
       ok: false,
-      message: `payload is not JSON-serializable: ${errorMessage(error)}`,
+      message: `${field} is not JSON-serializable: ${errorMessage(error)}`,
     };
   }
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);

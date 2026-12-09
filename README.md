@@ -308,7 +308,7 @@ const user = await outbox.transaction(db, async (tx, enqueue) => {
     tenantKey: user.orgId, // scopes dedupe and operator actions
     correlationId: requestId, // find related jobs later
     delayMs: 60_000, // run no earlier than a minute from now
-    metadata: { source: 'signup' }, // passed to the handler as ctx.metadata
+    metadata: { source: 'signup' }, // durable, bounded context passed as ctx.metadata
   });
 
   // A rejected job is a result, not a throw: throw it, or the user commits without its job.
@@ -1070,6 +1070,7 @@ export const outboxFor = (env: Env) =>
 | `recordNudges`       | Record nudge results on the row (on the lane's idle connection when it holds one). Cron handoff nudges are always recorded: their cooldown reads `nudge_sent_at`.      |
 | `operationTimeoutMs` | Bound for one operator action (`cancel`, `replay`, `retryNow`, …): acquisition, SQL and close. Past it the connection is destroyed and the call rejects. Default 60 s. |
 | `maxPayloadBytes`    | Largest payload accepted, as JSON bytes. Default 256 KiB; larger ones return `invalid_payload`.                                                                        |
+| `maxMetadataBytes`   | Largest metadata accepted, as JSON bytes. Default 256 KiB; non-JSON or larger values return `invalid_payload`. Metadata is durable and read with claims and inspection. |
 | `strictEnqueue`      | `true`: enqueues throw `EnqueueRefusedError` instead of returning `invalid_payload` / `dedupe_conflict`, and `createOutbox` returns a `StrictOutbox`. Default `false`. |
 | `generateId`         | Job id generator. Default `uuidv7()`. Must return a UUID; prefer time-ordered ids for index locality.                                                                  |
 | `clock`              | For tests: see [Testing](#testing).                                                                                                                                    |
