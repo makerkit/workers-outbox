@@ -72,7 +72,7 @@ function mailStub() {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
-            success,
+            success: form.get('response') === 'malformed-response' ? undefined : success,
             action: 'signup',
             hostname: '127.0.0.1',
             'error-codes': unavailable ? ['internal-error'] : [],
@@ -416,8 +416,10 @@ describe.skipIf(!wrangler)('example Worker under wrangler dev', () => {
     });
 
     it('reports a Turnstile service failure as unavailable', async () => {
-      const res = await signup('unavailable@example.com', { token: 'unavailable' });
-      expect(res.status).toBe(503);
+      for (const token of ['unavailable', 'malformed-response']) {
+        const res = await signup('unavailable@example.com', { token });
+        expect(res.status).toBe(503);
+      }
     });
 
     it('a failed Turnstile proof cannot create a user, job or email', async () => {

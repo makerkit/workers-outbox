@@ -17,7 +17,7 @@ It is typechecked with the library (`pnpm typecheck`), so it can't drift from th
 Each item fails quietly if missing, so check them all:
 
 1. **PostgreSQL 17+.** Older servers can't run `transaction_timeout`.
-2. **Schema.** Generate and apply the migration with drizzle-kit (from `src/schema.ts`), or apply `OUTBOX_MIGRATIONS` from `./sql`. Then run `verifyOutboxSchema(db)` in CI or a release step and fail on any result. With drizzle-kit this is the only version check.
+2. **Schema.** Generate and apply the migration for the users and outbox tables with drizzle-kit (from `src/schema.ts`). If you apply `OUTBOX_MIGRATIONS` from `./sql`, also migrate the app’s `users` table from `src/schema.ts`. Then run `verifyOutboxSchema(db)` in CI or a release step and fail on any result. With drizzle-kit this is the only version check.
 3. **Two Hyperdrive configs** for the same database: the app's, and `OUTBOX_DB` with caching disabled.
 4. **Turnstile.** Replace `TURNSTILE_HOSTNAME` with the signup client's hostname, render the widget with the `signup` action, submit its fresh token as `turnstileToken`, and store the server-side key with `wrangler secret put TURNSTILE_SECRET_KEY`. Siteverify tokens are single-use and expire after five minutes.
 5. **The signup guard Durable Object.** Keep the binding and SQLite migration in `wrangler.jsonc`; every deployment uses the single `signup` object to serialize all signup quotas.

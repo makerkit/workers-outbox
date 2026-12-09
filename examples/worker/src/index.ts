@@ -101,6 +101,7 @@ async function verifyTurnstile(
   token: string,
   source: string | undefined,
 ): Promise<'valid' | 'invalid' | 'unavailable'> {
+  if (!env.TURNSTILE_SECRET_KEY?.trim() || !env.TURNSTILE_HOSTNAME?.trim()) return 'unavailable';
   const form = new URLSearchParams({ secret: env.TURNSTILE_SECRET_KEY, response: token });
 
   if (source) form.set('remoteip', source);
@@ -110,6 +111,7 @@ async function verifyTurnstile(
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: form,
+      redirect: 'error',
       signal: AbortSignal.timeout(5_000),
     });
 
@@ -122,7 +124,8 @@ async function verifyTurnstile(
       'error-codes'?: unknown;
     };
 
-    if (result.success !== true) {
+    if (typeof result?.success !== 'boolean') return 'unavailable';
+    if (!result.success) {
       const codes = result['error-codes'];
       if (
         Array.isArray(codes) &&

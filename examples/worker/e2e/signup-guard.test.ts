@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import worker from '../src/index';
 import { consumeSignupQuota, SIGNUP_QUOTA, type SignupQuotaWindow } from '../src/signup-guard';
 
 const key = (value: number) => value.toString(16).padStart(64, '0');
@@ -67,4 +68,32 @@ describe('signup quota guard', () => {
       resetAt: 1_000 + SIGNUP_QUOTA.windowMs,
     });
   });
+});
+
+it('reports missing verification configuration before contacting Siteverify', async () => {
+  const verify = vi.fn();
+  vi.stubGlobal('fetch', verify);
+  try {
+    for (const missing of ['TURNSTILE_SECRET_KEY', 'TURNSTILE_HOSTNAME']) {
+      const env: Parameters<typeof worker.fetch>[1] = {
+        DB: { connectionString: '' },
+        OUTBOX_DB: { connectionString: '' },
+        OUTBOX_QUEUE: { send: vi.fn() },
+        SIGNUP_GUARD: { idFromName: vi.fn(), get: vi.fn() },
+        CF_VERSION_METADATA: { timestamp: '' },
+        RESEND_API_KEY: '',
+        TURNSTILE_SECRET_KEY: 'secret',
+        TURNSTILE_HOSTNAME: 'example.com',
+        [missing]: '',
+      };
+      const request = new Request('https://example.com/signup', {
+        method: 'POST',
+        body: JSON.stringify({ email: 'user@example.com', turnstileToken: 'token' }),
+      });
+      expect((await worker.fetch(request, env, { waitUntil() {} })).status).toBe(503);
+    }
+    expect(verify).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
