@@ -4,7 +4,14 @@ import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { queryRows, type SqlRunner } from '../drizzle/catalog';
-import { pgSuiteDrivers, pgUrls, testDrivers, type TestDriver } from '../test-support/drivers';
+import { isGuardedPgClient } from '../pg/guard-client';
+import {
+  pgSuiteDrivers,
+  pgUrls,
+  testDrivers,
+  type TestDriver,
+  type PgDriver,
+} from '../test-support/drivers';
 import { boundedRead } from './bounded';
 import { countJobs } from './index';
 
@@ -52,7 +59,7 @@ describe.each(testDrivers())('bounded inspection reads on $name', ({ create }) =
 describe.skipIf(pgUrls().length === 0).each(pgSuiteDrivers())(
   'bounded inspection reads on $name',
   ({ create }) => {
-    let driver: TestDriver;
+    let driver: PgDriver;
 
     beforeAll(async () => {
       driver = await create();
@@ -111,16 +118,28 @@ describe.skipIf(pgUrls().length === 0).each(pgSuiteDrivers())(
       }
     });
 
+    it('guards the savepoint on the outer checkout and preserves outer ownership', async () => {
+      const db = drizzle({ client: driver.pool });
+      await db.transaction(async (outer) => {
+        const clientOf = (tx: SqlRunner) =>
+          (tx as unknown as { _: { session: { client: object } } })._.session.client;
+        const outerClient = clientOf(outer);
+        await boundedRead(outer, {}, async (inner) => {
+          expect(isGuardedPgClient(clientOf(inner))).toBe(true);
+          expect(clientOf(outer)).toBe(outerClient);
+          await timeoutOf(inner);
+        });
+        expect(await timeoutOf(outer)).toBe('0');
+      });
+    });
+
     it('reuses a healthy checkout after a successful bounded read', async () => {
       const pool = new Pool({ ...driver.pool.options, max: 1, connectionTimeoutMillis: 500 });
       const db = drizzle({ client: pool });
 
       try {
         const pid = await boundedRead(db, { statementTimeoutMs: 5_000 }, async (tx) => {
-          const [row] = await queryRows<{ pid: number }>(
-            tx,
-            sql`SELECT pg_backend_pid() AS pid`,
-          );
+          const [row] = await queryRows<{ pid: number }>(tx, sql`SELECT pg_backend_pid() AS pid`);
 
           return Number(row!.pid);
         });

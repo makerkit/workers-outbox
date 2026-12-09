@@ -20,10 +20,9 @@ function pgSession<Tx>(db: unknown) {
 }
 
 /** Drizzle starts and finishes the transaction. We own its checkout, including a failed BEGIN. */
-async function guardedTransaction<Tx, R>(
+async function withGuardedSession<Tx, R>(
   session: PgSession<Tx>,
-  work: Work<Tx, R>,
-  config?: PgTransactionConfig,
+  run: (scoped: PgSession<Tx>) => Promise<R>,
 ) {
   const driver = session.client;
   const pooled = 'totalCount' in driver;
@@ -43,7 +42,7 @@ async function guardedTransaction<Tx, R>(
     const scoped: PgSession<Tx> = Object.create(session, {
       client: { value: guardPgClient(client, discard) },
     });
-    return await scoped.transaction(work, config);
+    return await run(scoped);
   } finally {
     client.off('error', onError);
     if (pooled && !discarded) (client as PoolClient).release();
@@ -73,7 +72,9 @@ async function routedTransaction<Tx, R>(
     const own = Object.getOwnPropertyDescriptor(session, 'transaction');
     const dispatch: PgSession<Tx>['transaction'] = function (this: PgSession<Tx>, fn, config) {
       if (this === session && callers.has(scope.getStore())) {
-        return scope.run(undefined, () => guardedTransaction(session, fn, config));
+        return scope.run(undefined, () =>
+          withGuardedSession(session, (scoped) => scoped.transaction(fn, config)),
+        );
       }
       return original.bind(this)(fn, config);
     };
@@ -150,7 +151,20 @@ export function producerTransaction<Tx, R>(db: Transactional<Tx>, work: Work<Tx,
   if (!session) return delegatedTransaction(db, work);
   if (typeof session.client?.query !== 'function' || isGuardedPgClient(session.client))
     return db.transaction(work);
+  // A node-pg transaction starts its savepoint through this.session directly.
+  // Scope that receiver so the outer transaction keeps ownership of its client.
+  const prototype = Object.getPrototypeOf(db);
+  if (
+    prototype?.constructor?.[entityKind] === 'NodePgTransaction' &&
+    db.transaction === prototype.transaction
+  ) {
+    return withGuardedSession(session, (scoped) => {
+      const nested: Transactional<Tx> = Object.create(db, { session: { value: scoped } });
+      return nested.transaction(work);
+    });
+  }
+
   return hasStockTransaction(db)
-    ? guardedTransaction(session, work)
+    ? withGuardedSession(session, (scoped) => scoped.transaction(work))
     : routedTransaction(db, session, work);
 }
