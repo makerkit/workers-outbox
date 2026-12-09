@@ -502,6 +502,13 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
       });
     });
 
+    it('decodes an independent snapshot of a queued batch', () => {
+      const ids = [nudgeId(1)];
+      const decoded = decodeMessage({ v: 1, type: 'nudge', ids });
+      ids[0] = nudgeId(2);
+      expect(decoded).toEqual({ ok: true, message: { v: 1, type: 'nudge', ids: [nudgeId(1)] } });
+    });
+
     it('keeps diagnostic samples bounded without serializing unrelated fields', () => {
       const id = nudgeId();
       const body = {

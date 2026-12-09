@@ -1,4 +1,4 @@
-import { isNudgeIds, type OutboxMessage } from '../runtime/types';
+import { readNudgeIds, type OutboxMessage } from '../runtime/types';
 
 const MAX_BODY_PREVIEW = 500;
 
@@ -19,9 +19,9 @@ export function decodeMessage(body: unknown): DecodedMessage {
   }
 
   if (candidate['type'] === 'nudge') {
-    const ids = candidate['ids'];
+    const ids = readNudgeIds(candidate['ids']);
 
-    if (isNudgeIds(ids)) {
+    if (ids) {
       return { ok: true, message: { v: 1, type: 'nudge', ids } };
     }
 

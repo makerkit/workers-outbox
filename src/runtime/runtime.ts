@@ -40,7 +40,7 @@ import { sanitizeErrorMessage, type MessageRedactor } from './sanitize-message';
 import { serializeError } from './serialize-error';
 import {
   isNudgeId,
-  isNudgeIds,
+  readNudgeIds,
   MAX_IDS_PER_NUDGE,
   MAX_QUEUE_DELAY_SECONDS,
   type Clock,
@@ -1099,13 +1099,14 @@ export function createRuntime(config: RuntimeConfig) {
   ) {
     const report = emptyReport();
 
-    if (!isNudgeIds(ids)) {
+    const validatedIds = readNudgeIds(ids);
+    if (!validatedIds) {
       throw new Error(
         `processNudge: ids must contain 1–${MAX_IDS_PER_NUDGE} UUIDs of 36 characters each`,
       );
     }
 
-    const unique = [...new Set(ids.map((id) => id.toLowerCase()))];
+    const unique = [...new Set(validatedIds.map((id) => id.toLowerCase()))];
     const started = clock.nowMs();
     // The budget's own window, and never past the invocation's.
     const deadlineAt = Math.min(started + budget.deadlineMs, options.deadlineAt ?? Infinity);

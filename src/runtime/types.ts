@@ -55,19 +55,17 @@ const UUID_TEXT_LENGTH = 36;
 export const isNudgeId = (id: unknown): id is string =>
   typeof id === 'string' && id.length === UUID_TEXT_LENGTH && isUuid(id);
 
-/** The bounded wire envelope accepted by both queue decoding and targeted processing. */
-export function isNudgeIds(value: unknown): value is string[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_IDS_PER_NUDGE) {
-    return false;
+/** Copy only the validated, indexed values from the wire array. */
+export function readNudgeIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return;
+  const count = value.length;
+  if (count === 0 || count > MAX_IDS_PER_NUDGE) return;
+
+  const ids: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const id: unknown = value[index];
+    if (!isNudgeId(id)) return;
+    ids.push(id);
   }
-
-  for (let i = 0; i < value.length; i++) {
-    const id = value[i];
-
-    if (!isNudgeId(id)) {
-      return false;
-    }
-  }
-
-  return true;
+  return ids;
 }
