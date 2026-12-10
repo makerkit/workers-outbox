@@ -127,12 +127,24 @@ const isDue = (alias: SQL) =>
 
 // A dedupe-race loser inserts nothing; the follow-up SELECT (fresh READ COMMITTED snapshot) sees
 // the winner. Under REPEATABLE READ+ Postgres raises 40001 for the caller's retry instead.
-export async function insertJob(tx: SqlRunner, job: NewJob, now: Date | null) {
+export async function insertJob(
+  tx: SqlRunner,
+  job:
+    | NewJob
+    | (Omit<NewJob, 'payload' | 'metadata'> & {
+        wire: { payload: string; metadata: string };
+      }),
+  now: Date | null,
+) {
+  const wire =
+    'wire' in job
+      ? job.wire
+      : { payload: JSON.stringify(job.payload), metadata: JSON.stringify(job.metadata) };
   const inserted = await queryRows<{ id: string; kind: string; tenant_key: string | null }>(
     tx,
     sql`INSERT INTO "outbox"."job" (id, kind, dedupe_key, payload, tenant_key, correlation_id, metadata, min_version_ms, available_at, created_at, updated_at)
-        VALUES (${job.id}, ${job.kind}, ${job.dedupeKey}, ${jsonb(job.payload)}, ${job.tenantKey}, ${job.correlationId},
-                ${jsonb(job.metadata)}, ${job.minVersionMs ?? null}::bigint, ${dbNow(now)} + ${ms(job.delayMs)}, ${dbNow(now)}, ${dbNow(now)})
+        VALUES (${job.id}, ${job.kind}, ${job.dedupeKey}, ${wire.payload}::jsonb, ${job.tenantKey}, ${job.correlationId},
+                ${wire.metadata}::jsonb, ${job.minVersionMs ?? null}::bigint, ${dbNow(now)} + ${ms(job.delayMs)}, ${dbNow(now)}, ${dbNow(now)})
         ON CONFLICT ((COALESCE(tenant_key, '')), dedupe_key) DO NOTHING
         RETURNING id, kind, tenant_key`,
   );

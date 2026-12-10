@@ -76,6 +76,12 @@ export interface OutboxBaseOptions<J extends readonly AnyJob[]> {
    * object storage (e.g. R2) and enqueue its key. Default 256 KiB.
    */
   maxPayloadBytes?: number;
+  /**
+   * Largest metadata `enqueue` accepts, in UTF-8 bytes of its JSON form; a bigger or non-JSON
+   * value returns `invalid_payload`. Metadata is durable and read with claims and inspection, so
+   * keep it small and put large data in object storage. Default 256 KiB.
+   */
+  maxMetadataBytes?: number;
   /** Runs in the settle transaction before the job row write; commits only if the transition applies. */
   onTransition?: TransitionHook;
   events?: EventSink;
@@ -164,6 +170,8 @@ export const RUNTIME = Symbol('workers-outbox.runtime');
 const MAX_DEDUPE_KEY_LENGTH = 512;
 
 export const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
+
+export const DEFAULT_MAX_METADATA_BYTES = 256 * 1024;
 
 const MAX_ERASE_BATCH = 10_000;
 
@@ -273,6 +281,14 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     );
   }
 
+  const maxMetadataBytes = options.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES;
+
+  if (!Number.isInteger(maxMetadataBytes) || maxMetadataBytes < 2) {
+    throw new Error(
+      `createOutbox: maxMetadataBytes must be an integer of at least 2 bytes, got ${maxMetadataBytes}`,
+    );
+  }
+
   // Operator actions run outside any invocation deadline: they get their own, and a session
   // abandoned mid-query is destroyed, never returned to a pool.
   const withConnection = async <T>(
@@ -311,10 +327,11 @@ export function createOutbox<const J extends readonly AnyJob[]>(
 
     const result = await producerTransaction(db, (tx) =>
       work(tx, async (job, request) => {
+        const requestedDelay = request.delayMs;
         const enqueued = await outbox.enqueue(tx, job, request);
 
         if (enqueued.status === 'created') {
-          const delayMs = Number.isFinite(request.delayMs) ? Math.max(0, request.delayMs!) : 0;
+          const delayMs = Number.isFinite(requestedDelay) ? Math.max(0, requestedDelay!) : 0;
 
           // Rounded up: an early nudge misses, a late one by under a second is harmless.
           const delaySeconds = Math.ceil(delayMs / 1_000);
@@ -370,16 +387,25 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         );
       }
 
-      if (request.tenantKey === '') {
+      const {
+        tenantKey,
+        dedupeKey,
+        correlationId,
+        delayMs,
+        payload,
+        metadata: inputMetadata,
+      } = request;
+      if (tenantKey === '') {
         throw new Error('outbox.enqueue: tenantKey must be non-empty, or null for no tenant');
       }
 
-      if (request.dedupeKey.length === 0 || request.dedupeKey.length > MAX_DEDUPE_KEY_LENGTH) {
+      if (dedupeKey.length === 0 || dedupeKey.length > MAX_DEDUPE_KEY_LENGTH) {
         throw new Error(`outbox.enqueue: dedupeKey must be 1–${MAX_DEDUPE_KEY_LENGTH} characters`);
       }
 
-      // Persist the JSON form of the *input*; execution parses it once (transforms run once).
-      const wire = toWire(request.payload, maxPayloadBytes);
+      // Persist canonical JSON snapshots of caller input; execution parses payload once
+      // (transforms run once), and later caller mutation cannot change durable metadata.
+      const wire = toWire(payload, maxPayloadBytes, 'payload', 'maxPayloadBytes');
 
       if (!wire.ok) {
         return refused(job.kind, {
@@ -388,10 +414,32 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         });
       }
 
-      const validated = await job.payload['~standard'].validate(wire.value);
+      const metadata = toWire(
+        inputMetadata ?? {},
+        maxMetadataBytes,
+        'metadata',
+        'maxMetadataBytes',
+      );
+
+      const validated = await job.payload['~standard'].validate(JSON.parse(wire.json) as unknown);
 
       if (validated.issues) {
         return refused(job.kind, { status: 'invalid_payload', issues: validated.issues });
+      }
+
+      if (!metadata.ok) {
+        return refused(job.kind, {
+          status: 'invalid_payload',
+          issues: [{ message: metadata.message }],
+        });
+      }
+
+      // toWire returns JSON.stringify output, so the first character identifies its root.
+      if (!metadata.json.startsWith('{')) {
+        return refused(job.kind, {
+          status: 'invalid_payload',
+          issues: [{ message: 'metadata must serialize to a JSON object' }],
+        });
       }
 
       const id = generateId();
@@ -405,12 +453,11 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         {
           id,
           kind: job.kind,
-          dedupeKey: request.dedupeKey,
-          payload: wire.value,
-          tenantKey: request.tenantKey ?? null,
-          correlationId: request.correlationId ?? null,
-          metadata: request.metadata ?? {},
-          delayMs: Math.max(0, request.delayMs ?? 0),
+          dedupeKey,
+          wire: { payload: wire.json, metadata: metadata.json },
+          tenantKey: tenantKey ?? null,
+          correlationId: correlationId ?? null,
+          delayMs: Math.max(0, delayMs ?? 0),
           minVersionMs: version?.mineMs ?? null,
         },
         clock.dbNow(),
@@ -673,14 +720,16 @@ const tenantScope = ({ tenantKey }: TenantScope) => (tenantKey === undefined ? {
 const utf8 = new TextEncoder();
 
 function toWire(
-  payload: unknown,
+  value: unknown,
   maxBytes: number,
-): { ok: true; value: unknown } | { ok: false; message: string } {
+  field: 'payload' | 'metadata',
+  maxBytesOption: 'maxPayloadBytes' | 'maxMetadataBytes',
+): { ok: true; json: string } | { ok: false; message: string } {
   try {
-    const json = JSON.stringify(payload);
+    const json = JSON.stringify(value);
 
     if (json === undefined) {
-      return { ok: false, message: 'payload is not JSON-serializable' };
+      return { ok: false, message: `${field} is not JSON-serializable` };
     }
 
     // Cheap bound first: a UTF-8 string is at most 3 bytes per UTF-16 code unit.
@@ -689,15 +738,23 @@ function toWire(
     if (bytes > maxBytes) {
       return {
         ok: false,
-        message: `payload is ${bytes} bytes as JSON, over maxPayloadBytes (${maxBytes}); store it elsewhere and enqueue a reference`,
+        message: `${field} is ${bytes} bytes as JSON, over ${maxBytesOption} (${maxBytes}); store it elsewhere and enqueue a reference`,
       };
     }
 
-    return { ok: true, value: JSON.parse(json) as unknown };
+    // JSON.stringify escapes lone surrogates and NUL. PostgreSQL JSONB cannot store
+    // these escapes. Skip escaped backslashes so literal escape text stays valid.
+    if (json.includes('\\u')) {
+      for (const match of json.matchAll(/\\(?:\\|u(?:0000|d[89a-f][0-9a-f]{2}))/gi)) {
+        if (match[0].length === 6)
+          return { ok: false, message: `${field} contains text PostgreSQL JSONB cannot store` };
+      }
+    }
+    return { ok: true, json };
   } catch (error) {
     return {
       ok: false,
-      message: `payload is not JSON-serializable: ${errorMessage(error)}`,
+      message: `${field} is not JSON-serializable: ${errorMessage(error)}`,
     };
   }
 }

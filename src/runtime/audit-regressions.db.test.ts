@@ -242,6 +242,149 @@ describe('F2: the stored payload is parsed exactly once', () => {
     ).toThrow(/maxPayloadBytes/);
   });
 
+  it('rejects metadata over maxMetadataBytes before inserting it', async () => {
+    const job = defineJob({
+      kind: 'audit.big-metadata',
+      timeoutMs: 1_000,
+      payload: z.number(),
+      handle: async () => ok(),
+    });
+    const outbox = createOutbox({
+      jobs: [job],
+      connect: laneConnector(driver).connect,
+      maxMetadataBytes: 32,
+    });
+
+    const result = await outbox.enqueue(driver.db, job, {
+      payload: 1,
+      dedupeKey: 'big-metadata',
+      // 30 UTF-8 bytes of text plus 12 bytes of JSON structure.
+      metadata: { label: '€'.repeat(10) },
+    });
+
+    expect(result).toMatchObject({
+      status: 'invalid_payload',
+      issues: [
+        { message: expect.stringMatching(/42 bytes as JSON, over maxMetadataBytes \(32\)/) },
+      ],
+    });
+    expect(
+      await driver.db.execute(sql`SELECT 1 FROM "outbox"."job" WHERE dedupe_key = 'big-metadata'`),
+    ).toMatchObject({ rows: [] });
+    expect(() =>
+      createOutbox({ jobs: [job], connect: laneConnector(driver).connect, maxMetadataBytes: 1 }),
+    ).toThrow(/maxMetadataBytes/);
+    const minimal = createOutbox({
+      jobs: [job],
+      connect: laneConnector(driver).connect,
+      maxMetadataBytes: 2,
+    });
+    expect(
+      await minimal.enqueue(driver.db, job, { payload: 1, dedupeKey: 'empty-metadata' }),
+    ).toMatchObject({ status: 'created' });
+  });
+
+  it('rejects non-JSON metadata as a controlled enqueue refusal', async () => {
+    const job = defineJob({
+      kind: 'audit.non-json-metadata',
+      timeoutMs: 1_000,
+      payload: z.number(),
+      handle: async () => ok(),
+    });
+    const outbox = createOutbox({ jobs: [job], connect: laneConnector(driver).connect });
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+
+    for (const [dedupeKey, metadata] of [
+      ['circular', circular],
+      ['bigint', { value: 1n }],
+    ] as const) {
+      expect(
+        await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey, metadata }),
+      ).toMatchObject({
+        status: 'invalid_payload',
+        issues: [{ message: expect.stringMatching(/metadata is not JSON-serializable/) }],
+      });
+    }
+  });
+
+  it('preserves the original wire payload even when its schema normalizes in place', async () => {
+    const job = defineJob({
+      kind: 'audit.mutating-schema',
+      timeoutMs: 1000,
+      payload: z.preprocess(
+        (input) => {
+          const value = input as { label: string };
+          value.label += '!';
+          return value;
+        },
+        z.object({ label: z.string() }),
+      ),
+      handle: async () => ok(),
+    });
+    const outbox = createOutbox({ jobs: [job], connect: laneConnector(driver).connect });
+    const metadata = { label: 'original' };
+    const pending = outbox.enqueue(driver.db, job, {
+      payload: { label: 'hello' },
+      dedupeKey: 'mutating-schema',
+      metadata,
+    });
+    metadata.label = 'later';
+    expect(await pending).toMatchObject({ status: 'created' });
+    expect(
+      await driver.db.execute(
+        sql`SELECT payload,metadata FROM "outbox"."job" WHERE dedupe_key = 'mutating-schema'`,
+      ),
+    ).toMatchObject({ rows: [{ payload: { label: 'hello' }, metadata: { label: 'original' } }] });
+  });
+
+  it('refuses JSONB-incompatible text while preserving literal escape text', async () => {
+    const job = defineJob({
+      kind: 'audit.jsonb-text',
+      timeoutMs: 1000,
+      payload: z.string(),
+      handle: async () => ok(),
+    });
+    const outbox = createOutbox({ jobs: [job], connect: laneConnector(driver).connect });
+    await driver.db.transaction(async (tx) => {
+      for (const label of ['\u0000', '\ud800']) {
+        expect(
+          await outbox.enqueue(tx, job, { payload: 'ok', dedupeKey: 'text', metadata: { label } }),
+        ).toMatchObject({ status: 'invalid_payload' });
+      }
+      expect(
+        await outbox.enqueue(tx, job, {
+          payload: 'ok',
+          dedupeKey: 'text',
+          metadata: { label: '\\u0000' },
+        }),
+      ).toMatchObject({ status: 'created' });
+    });
+  });
+
+  it('stores an independent JSON snapshot of accepted metadata', async () => {
+    let received: Readonly<Record<string, unknown>> | undefined;
+    const job = defineJob({
+      kind: 'audit.metadata-snapshot',
+      timeoutMs: 1_000,
+      payload: z.number(),
+      handle: async (_payload, ctx) => {
+        received = ctx.metadata;
+
+        return ok();
+      },
+    });
+    const outbox = createOutbox({ jobs: [job], connect: laneConnector(driver).connect });
+    const metadata = { source: 'signup', nested: { attempt: 1 } };
+
+    await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey: 'snapshot', metadata });
+    metadata.source = 'mutated';
+    metadata.nested.attempt = 2;
+    await outbox[RUNTIME].drain(budget, 'sweep');
+
+    expect(received).toEqual({ source: 'signup', nested: { attempt: 1 } });
+  });
+
   it('hands a coerced Date to the handler', async () => {
     let received: unknown;
     const at = new Date('2026-01-02T03:04:05.000Z');
