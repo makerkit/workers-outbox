@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 
 import { queryRows, type SqlRunner } from '../drizzle/catalog';
+import { producerTransaction } from '../pg/producer-transaction';
 
 /**
  * Default bound on one inspection read. A long scan holds back the xmin horizon, so autovacuum
@@ -45,7 +46,7 @@ export async function boundedRead<T>(
     return read(db);
   }
 
-  return db.transaction(async (tx) => {
+  return producerTransaction(db, async (tx) => {
     const [previous] = await queryRows<{ previous: string }>(
       tx,
       sql`SELECT current_setting('statement_timeout') AS previous,
