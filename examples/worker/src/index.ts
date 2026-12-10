@@ -8,9 +8,17 @@ import {
 import { createPgConnector } from '@makerkit/workers-outbox/pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Client } from 'pg';
+import { z } from 'zod';
 
 import { createMailer, welcomeEmail } from './jobs';
 import { users } from './schema';
+
+export { SignupGuard } from './signup-guard';
+
+interface SignupGuardNamespace {
+  idFromName(name: string): unknown;
+  get(id: unknown): { fetch(request: Request): Promise<Response> };
+}
 
 // Typed structurally, so the example needs no extra packages; `wrangler types` gives the real ones.
 interface Env {
@@ -19,10 +27,15 @@ interface Env {
   /** A second Hyperdrive config for the outbox, same database, caching disabled. */
   OUTBOX_DB: { connectionString: string };
   OUTBOX_QUEUE: QueueSender;
+  SIGNUP_GUARD: SignupGuardNamespace;
   CF_VERSION_METADATA: { timestamp: string };
   RESEND_API_KEY: string;
+  TURNSTILE_HOSTNAME: string;
+  TURNSTILE_SECRET_KEY: string;
   /** Optional: the mail API's base URL (the e2e test points it at a local stub). */
   MAILER_URL?: string;
+  /** Optional: the Turnstile endpoint (the e2e test points it at a local stub). */
+  TURNSTILE_URL?: string;
 }
 
 interface ExecutionContext {
@@ -30,6 +43,133 @@ interface ExecutionContext {
 }
 
 const log = (event: unknown) => console.log(JSON.stringify(event));
+const MAX_SIGNUP_BODY_BYTES = 4_096;
+const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+const signupPayload = z.object({
+  email: z.email(),
+  turnstileToken: z.string().min(1).max(2_048),
+});
+
+class BodyTooLargeError extends Error {}
+
+/** Read at most the configured bytes, including when Content-Length is absent or dishonest. */
+async function readSignupJson(request: Request): Promise<unknown> {
+  const declaredLength = Number(request.headers.get('content-length'));
+
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_SIGNUP_BODY_BYTES) {
+    throw new BodyTooLargeError();
+  }
+
+  if (!request.body) return null;
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+
+      size += value.byteLength;
+
+      if (size > MAX_SIGNUP_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new BodyTooLargeError();
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+}
+
+async function verifyTurnstile(
+  env: Env,
+  token: string,
+  source: string | undefined,
+): Promise<'valid' | 'invalid' | 'unavailable'> {
+  if (!env.TURNSTILE_SECRET_KEY?.trim() || !env.TURNSTILE_HOSTNAME?.trim()) return 'unavailable';
+  const form = new URLSearchParams({ secret: env.TURNSTILE_SECRET_KEY, response: token });
+
+  if (source) form.set('remoteip', source);
+
+  try {
+    const response = await fetch(env.TURNSTILE_URL ?? TURNSTILE_VERIFY_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: form,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5_000),
+    });
+
+    if (!response.ok) return 'unavailable';
+
+    const result = (await response.json()) as {
+      action?: unknown;
+      hostname?: unknown;
+      success?: unknown;
+      'error-codes'?: unknown;
+    };
+
+    if (typeof result?.success !== 'boolean') return 'unavailable';
+    if (!result.success) {
+      const codes = result['error-codes'];
+      if (
+        Array.isArray(codes) &&
+        codes.some(
+          (code) =>
+            code === 'internal-error' ||
+            code === 'invalid-input-secret' ||
+            code === 'missing-input-secret',
+        )
+      ) {
+        return 'unavailable';
+      }
+      return 'invalid';
+    }
+
+    return result.action === 'signup' && result.hostname === env.TURNSTILE_HOSTNAME
+      ? 'valid'
+      : 'invalid';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+async function quotaKey(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function checkSignupQuota(env: Env, source: string, recipient: string): Promise<Response> {
+  const [sourceKey, recipientKey] = await Promise.all([
+    quotaKey(source),
+    quotaKey(recipient.toLowerCase()),
+  ]);
+  const id = env.SIGNUP_GUARD.idFromName('signup');
+
+  return env.SIGNUP_GUARD.get(id).fetch(
+    new Request('https://signup-guard/check', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source: sourceKey, recipient: recipientKey }),
+    }),
+  );
+}
 
 /** Postgres 23505, wherever drizzle nests the driver's error. */
 function isUniqueViolation(error: unknown): boolean {
@@ -64,14 +204,55 @@ export default {
       return new Response('not found', { status: 404 });
     }
 
-    // Validate at the edge with the job's own schema: a bad request never opens a transaction.
-    const body = welcomeEmail.payload.safeParse(await request.json().catch(() => null));
+    let requestBody: unknown;
 
-    if (!body.success) {
-      return Response.json({ error: 'invalid email' }, { status: 400 });
+    try {
+      requestBody = await readSignupJson(request);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return Response.json({ error: 'request body too large' }, { status: 413 });
+      }
+
+      return Response.json({ error: 'invalid signup' }, { status: 400 });
     }
 
-    const { email } = body.data;
+    // Invalid input, failed proof and exhausted quotas never open a database transaction.
+    const body = signupPayload.safeParse(requestBody);
+
+    if (!body.success) {
+      return Response.json({ error: 'invalid signup' }, { status: 400 });
+    }
+
+    const { email, turnstileToken } = body.data;
+    const source = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+    const challenge = await verifyTurnstile(
+      env,
+      turnstileToken,
+      source === 'unknown' ? undefined : source,
+    );
+
+    if (challenge === 'invalid') {
+      return Response.json({ error: 'invalid challenge' }, { status: 403 });
+    }
+
+    if (challenge === 'unavailable') {
+      return Response.json({ error: 'challenge verification unavailable' }, { status: 503 });
+    }
+
+    let quota: Response;
+
+    try {
+      quota = await checkSignupQuota(env, source, email);
+    } catch {
+      return Response.json({ error: 'signup guard unavailable' }, { status: 503 });
+    }
+
+    if (quota.status === 429) return quota;
+
+    if (quota.status !== 204) {
+      return Response.json({ error: 'signup guard unavailable' }, { status: 503 });
+    }
+
     const client = new Client({ connectionString: env.DB.connectionString });
     // Before connect(): a session error outside a query would otherwise crash the Worker.
     client.on('error', (error) => log({ type: 'app_db_error', message: error.message }));

@@ -4,11 +4,17 @@
   "compatibility_date": "2026-11-01",
   // node-postgres needs the Node.js compatibility layer.
   "compatibility_flags": ["nodejs_compat"],
+  "vars": { "TURNSTILE_HOSTNAME": "<signup client hostname>" },
   "hyperdrive": [
     { "binding": "DB", "id": "<app hyperdrive id>" },
     // Same database, a separate config with caching disabled.
     { "binding": "OUTBOX_DB", "id": "<outbox hyperdrive id>" },
   ],
+  // One globally named instance atomically enforces signup quotas before database or queue work.
+  "durable_objects": {
+    "bindings": [{ "name": "SIGNUP_GUARD", "class_name": "SignupGuard" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SignupGuard"] }],
   "queues": {
     "producers": [{ "binding": "OUTBOX_QUEUE", "queue": "outbox" }],
     "consumers": [

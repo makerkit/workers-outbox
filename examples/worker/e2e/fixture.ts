@@ -9,6 +9,8 @@ import { z } from 'zod';
 
 import example from '../src/index';
 
+export { SignupGuard } from '../src/signup-guard';
+
 const job = defineJob({
   kind: 'e2e.read-timeout',
   payload: z.number(),

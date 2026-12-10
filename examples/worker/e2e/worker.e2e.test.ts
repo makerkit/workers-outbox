@@ -64,6 +64,34 @@ function mailStub() {
     let body = '';
     req.on('data', (chunk: Buffer) => (body += chunk.toString()));
     req.on('end', () => {
+      if (req.url === '/turnstile/v0/siteverify') {
+        const form = new URLSearchParams(body);
+        if (form.get('response') === 'redirected') {
+          res.writeHead(307, { location: '/unexpected-siteverify-redirect' });
+          res.end();
+          return;
+        }
+        const unavailable = form.get('response') === 'unavailable';
+        const success =
+          form.get('secret') === 'test' && form.get('response')?.startsWith('turnstile:');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: form.get('response') === 'malformed-response' ? undefined : success,
+            action: 'signup',
+            hostname: '127.0.0.1',
+            'error-codes': unavailable ? ['internal-error'] : [],
+          }),
+        );
+
+        return;
+      }
+
+      if (req.url === '/unexpected-siteverify-redirect') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ success: true, action: 'signup', hostname: '127.0.0.1' }));
+        return;
+      }
       const { to, subject } = JSON.parse(body) as { to: string; subject: string };
       requests.push({
         idempotencyKey: req.headers['idempotency-key'] as string | undefined,
@@ -196,6 +224,12 @@ describe.skipIf(!wrangler)('example Worker under wrangler dev', () => {
         `MAILER_URL:http://127.0.0.1:${mailPort}`,
         '--var',
         'RESEND_API_KEY:test',
+        '--var',
+        `TURNSTILE_URL:http://127.0.0.1:${mailPort}/turnstile/v0/siteverify`,
+        '--var',
+        'TURNSTILE_HOSTNAME:127.0.0.1',
+        '--var',
+        'TURNSTILE_SECRET_KEY:test',
       ],
       {
         cwd: WORKER_DIR,
@@ -244,12 +278,22 @@ describe.skipIf(!wrangler)('example Worker under wrangler dev', () => {
     rmSync(persistDir, { recursive: true, force: true });
   });
 
-  const signup = (email: string) =>
-    fetch(`${base}/signup`, {
+  let signupSource = 1;
+
+  const signup = (
+    email: string,
+    options: { rawBody?: string; source?: string; token?: string } = {},
+  ) => {
+    const source = options.source ?? `203.0.113.${signupSource++}`;
+
+    return fetch(`${base}/signup`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email }),
+      headers: { 'content-type': 'application/json', 'CF-Connecting-IP': source },
+      body:
+        options.rawBody ??
+        JSON.stringify({ email, turnstileToken: options.token ?? `turnstile:${email}:${source}` }),
     });
+  };
 
   const signedUp = async (email: string) => {
     const res = await signup(email);
@@ -369,6 +413,55 @@ describe.skipIf(!wrangler)('example Worker under wrangler dev', () => {
       expect(rows).toHaveLength(0);
     });
 
+    it('an oversized body is rejected before parsing or writing', async () => {
+      const email = 'oversized@example.com';
+      const res = await signup(email, {
+        rawBody: JSON.stringify({ email, turnstileToken: 'x'.repeat(4_096) }),
+      });
+
+      expect(res.status).toBe(413);
+      const { rows } = await pool.query(`SELECT 1 FROM users WHERE email = $1`, [email]);
+      expect(rows).toHaveLength(0);
+      expect(mail.to(email)).toHaveLength(0);
+    });
+
+    it('reports a Turnstile service failure as unavailable', async () => {
+      for (const token of ['unavailable', 'malformed-response', 'redirected']) {
+        const res = await signup('unavailable@example.com', { token });
+        expect(res.status).toBe(503);
+      }
+    });
+
+    it('a failed Turnstile proof cannot create a user, job or email', async () => {
+      const email = 'robot@example.com';
+      const res = await signup(email, { token: 'invalid' });
+
+      expect(res.status).toBe(403);
+      const { rows } = await pool.query<{ users: number; jobs: number }>(
+        `SELECT (SELECT count(*)::int FROM users WHERE email = $1) AS users,
+                (SELECT count(*)::int FROM "outbox"."job" WHERE payload->>'email' = $1) AS jobs`,
+        [email],
+      );
+      expect(rows[0]).toEqual({ users: 0, jobs: 0 });
+      expect(mail.to(email)).toHaveLength(0);
+    });
+
+    it('one source cannot allocate more than its hourly signup quota', async () => {
+      const source = '198.51.100.42';
+
+      for (let attempt = 0; attempt < 5; attempt++) {
+        expect((await signup(`source-${attempt}@example.com`, { source })).status).toBe(201);
+      }
+
+      const blockedEmail = 'source-blocked@example.com';
+      const blocked = await signup(blockedEmail, { source });
+
+      expect(blocked.status).toBe(429);
+      const { rows } = await pool.query(`SELECT 1 FROM users WHERE email = $1`, [blockedEmail]);
+      expect(rows).toHaveLength(0);
+      expect(mail.to(blockedEmail)).toHaveLength(0);
+    });
+
     it('a duplicate signup rolls back: 409, still one user, one job, one email', async () => {
       const key = await signedUp('twice@example.com');
       await until(key, 'succeeded');
@@ -386,7 +479,7 @@ describe.skipIf(!wrangler)('example Worker under wrangler dev', () => {
       expect(mail.to('twice@example.com')).toHaveLength(1);
     });
 
-    it('concurrent signups each get exactly one email', async () => {
+    it('concurrent signups from distinct sources each get exactly one email', async () => {
       const emails = Array.from({ length: 20 }, (_, i) => `burst-${i}@example.com`);
       const keys = await Promise.all(emails.map((email) => signedUp(email)));
 
