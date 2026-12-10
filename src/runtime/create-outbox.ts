@@ -167,6 +167,43 @@ export const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
 
 const MAX_ERASE_BATCH = 10_000;
 
+/** Maximum array entries accepted by one `cancelMany` or `replayMany` call. */
+export const MAX_BULK_OPERATION_IDS = 100;
+
+/** Maximum UTF-16 code units accepted as a `cancelMany` reason. */
+export const MAX_BULK_CANCEL_REASON_LENGTH = 2_000;
+
+function boundedBulkIds(operation: 'cancelMany' | 'replayMany', ids: readonly string[]) {
+  if (!Array.isArray(ids)) {
+    throw new Error(`outbox.${operation}: ids must be an array`);
+  }
+  const count = ids.length;
+  if (count > MAX_BULK_OPERATION_IDS) {
+    throw new Error(
+      `outbox.${operation}: ids must contain at most ${MAX_BULK_OPERATION_IDS} entries, got ${count}`,
+    );
+  }
+
+  // Snapshot the bounded input before connection acquisition can yield to caller code.
+  const snapshot: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const id: unknown = ids[index];
+    if (typeof id !== 'string' || id.length > 36) {
+      throw new Error(`outbox.${operation}: each id must be a string of at most 36 characters`);
+    }
+    snapshot.push(id);
+  }
+  return snapshot;
+}
+
+function assertBulkCancelReason(reason: string) {
+  if (typeof reason !== 'string' || reason.length > MAX_BULK_CANCEL_REASON_LENGTH) {
+    throw new Error(
+      `outbox.cancelMany: reason must be at most ${MAX_BULK_CANCEL_REASON_LENGTH} characters`,
+    );
+  }
+}
+
 export function createOutbox<const J extends readonly AnyJob[]>(
   options: OutboxOptions<J> & { strictEnqueue: true },
 ): StrictOutbox<J>;
@@ -407,33 +444,40 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     /** Call after commit; bare ids go to the default lane. Never throws. */
     nudge: (jobs: readonly (string | { id: string; kind: string })[]) => runtime.nudge(jobs),
 
-    cancel: (
+    cancel: async (
       ref: { id: string } | { dedupeKey: string; tenantKey: string | null },
       reason: string,
       scope: TenantScope = {},
-    ) =>
-      withConnection((c) =>
-        cancelJob(c.db, { ref, reason, now: clock.dbNow(), ...tenantScope(scope) }),
-      ),
+    ) => {
+      const selected =
+        'id' in ref ? { id: ref.id } : { dedupeKey: ref.dedupeKey, tenantKey: ref.tenantKey };
+      const tenant = tenantScope(scope);
+      return withConnection((c) =>
+        cancelJob(c.db, { ref: selected, reason, now: clock.dbNow(), ...tenant }),
+      );
+    },
 
-    replay: (id: string, scope: TenantScope = {}) =>
-      withReplayNudge((db, onReplayed) =>
+    replay: async (id: string, scope: TenantScope = {}) => {
+      const tenant = tenantScope(scope);
+      return withReplayNudge((db, onReplayed) =>
         replayJob(db, {
           id,
           now: clock.dbNow(),
-          ...tenantScope(scope),
+          ...tenant,
           onReplayed,
         }),
-      ),
+      );
+    },
 
     /** Makes a pending or retrying job due now. */
-    retryNow: (id: string, scope: TenantScope = {}) =>
-      withConnection(async (c) => {
+    retryNow: async (id: string, scope: TenantScope = {}) => {
+      const tenant = tenantScope(scope);
+      return withConnection(async (c) => {
         // The statement returns the kind, so routing the nudge never reads the attempt ledger.
         const { result, kind } = await rescheduleNow(c.db, {
           id,
           now: clock.dbNow(),
-          ...tenantScope(scope),
+          ...tenant,
         });
 
         if (result === 'rescheduled' && kind !== null) {
@@ -442,24 +486,39 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         }
 
         return result;
-      }),
+      });
+    },
 
-    /** One statement; every id gets a result. */
-    cancelMany: (ids: readonly string[], reason: string, scope: TenantScope = {}) =>
-      withConnection((c) =>
-        cancelJobs(c.db, { ids, reason, now: clock.dbNow(), ...tenantScope(scope) }),
-      ),
+    /** One statement; accepts at most `MAX_BULK_OPERATION_IDS` entries. */
+    cancelMany: async (ids: readonly string[], reason: string, scope: TenantScope = {}) => {
+      const tenant = tenantScope(scope);
+      const boundedIds = boundedBulkIds('cancelMany', ids);
+      assertBulkCancelReason(reason);
 
-    /** One statement; every id gets a result. */
-    replayMany: (ids: readonly string[], scope: TenantScope = {}) =>
-      withReplayNudge((db, onReplayed) =>
-        replayJobs(db, {
-          ids,
+      return withConnection((c) =>
+        cancelJobs(c.db, {
+          ids: boundedIds,
+          reason,
           now: clock.dbNow(),
-          ...tenantScope(scope),
+          ...tenant,
+        }),
+      );
+    },
+
+    /** One statement; accepts at most `MAX_BULK_OPERATION_IDS` entries. */
+    replayMany: async (ids: readonly string[], scope: TenantScope = {}) => {
+      const tenant = tenantScope(scope);
+      const boundedIds = boundedBulkIds('replayMany', ids);
+
+      return withReplayNudge((db, onReplayed) =>
+        replayJobs(db, {
+          ids: boundedIds,
+          now: clock.dbNow(),
+          ...tenant,
           onReplayed,
         }),
-      ),
+      );
+    },
 
     /** Erasure: deletes every job of one tenant, including in-flight ones. Returns the count. */
     eraseTenant: (tenantKey: string, opts: { batch?: number } = {}) =>
@@ -549,13 +608,13 @@ export interface Outbox<
   replay(id: string, scope?: TenantScope): Promise<Result<typeof replayJob>>;
   /** Makes a pending or retrying job due now, and nudges it. */
   retryNow(id: string, scope?: TenantScope): Promise<Result<typeof rescheduleNow>['result']>;
-  /** One statement; every id gets a result. */
+  /** One statement; accepts at most `MAX_BULK_OPERATION_IDS` entries. */
   cancelMany(
     ids: readonly string[],
     reason: string,
     scope?: TenantScope,
   ): Promise<Result<typeof cancelJobs>>;
-  /** One statement; every id gets a result. */
+  /** One statement; accepts at most `MAX_BULK_OPERATION_IDS` entries. */
   replayMany(ids: readonly string[], scope?: TenantScope): Promise<Result<typeof replayJobs>>;
   /** Erasure: deletes every job of one tenant, including in-flight ones. Returns the count. */
   eraseTenant(tenantKey: string, opts?: { batch?: number }): Promise<number>;
@@ -609,8 +668,7 @@ function normalizeQueues(
   return isQueueSender(queue) ? { default: queue } : { ...queue };
 }
 
-const tenantScope = (scope: TenantScope) =>
-  scope.tenantKey === undefined ? {} : { tenantKey: scope.tenantKey };
+const tenantScope = ({ tenantKey }: TenantScope) => (tenantKey === undefined ? {} : { tenantKey });
 
 const utf8 = new TextEncoder();
 

@@ -10,7 +10,12 @@ import { defineJob, type JobContext } from '../core/define-job';
 import { cancel, fail, ok, retry, type HandlerOutcome } from '../core/outcome';
 import { queryRows } from '../drizzle/catalog';
 import { testDrivers, type TestDriver } from '../test-support/drivers';
-import { createOutbox, RUNTIME } from './create-outbox';
+import {
+  createOutbox,
+  MAX_BULK_CANCEL_REASON_LENGTH,
+  MAX_BULK_OPERATION_IDS,
+  RUNTIME,
+} from './create-outbox';
 import {
   runawayCrash,
   attemptRows,
@@ -817,6 +822,85 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
   });
 
   describe('operator actions', () => {
+    it('uses the tenant selected when the operation starts', async () => {
+      const t = setup();
+      const job = await t.outbox.enqueue(driver.db, t.job, {
+        payload: { n: 1 },
+        dedupeKey: 'scope-snapshot',
+        tenantKey: 'first',
+      });
+      if (job.status !== 'created') throw new Error('expected a new job');
+      const scope = { tenantKey: 'first' };
+      const cancellation = t.outbox.cancelMany([job.id], 'operator', scope);
+      scope.tenantKey = 'second';
+      expect(await cancellation).toEqual({ [job.id]: 'cancelled' });
+      const replay = t.outbox.replayMany([job.id], scope);
+      scope.tenantKey = 'first';
+      expect(await replay).toEqual({ [job.id]: 'not_found' });
+    });
+
+    it('rejects oversized bulk requests before opening a connection', async () => {
+      const t = setup();
+      const oversized = Array<string>(MAX_BULK_OPERATION_IDS + 1).fill('not-a-uuid');
+
+      await expect(t.outbox.cancelMany(oversized, 'operator')).rejects.toThrow(
+        `at most ${MAX_BULK_OPERATION_IDS} entries`,
+      );
+      await expect(t.outbox.replayMany(oversized)).rejects.toThrow(
+        `at most ${MAX_BULK_OPERATION_IDS} entries`,
+      );
+      expect(t.lanes.opened).toEqual([]);
+    });
+
+    it('checks every entry before either bulk action acquires a connection', async () => {
+      const t = setup();
+      const id = '0190b2a0-0000-7000-8000-000000000001';
+      for (const invalid of [null, 123, 'x'.repeat(37)]) {
+        const ids = [id, invalid] as readonly string[];
+        await expect(t.outbox.cancelMany(ids, 'operator')).rejects.toThrow(/each id/);
+        await expect(t.outbox.replayMany(ids)).rejects.toThrow(/each id/);
+      }
+      expect(t.lanes.opened).toEqual([]);
+      const missing = await t.outbox.cancelMany(['__proto__'], 'operator');
+      expect(Object.hasOwn(missing, '__proto__')).toBe(true);
+      expect(missing['__proto__']).toBe('not_found');
+    });
+
+    it('rejects an oversized bulk cancellation reason before opening a connection', async () => {
+      const t = setup();
+
+      await expect(
+        t.outbox.cancelMany(['not-a-uuid'], 'x'.repeat(MAX_BULK_CANCEL_REASON_LENGTH + 1)),
+      ).rejects.toThrow(`at most ${MAX_BULK_CANCEL_REASON_LENGTH} characters`);
+      expect(t.lanes.opened).toEqual([]);
+    });
+
+    it('accepts the maximum bulk size and keeps tenant scoping and per-id results', async () => {
+      const t = setup();
+      const mine = (await t.outbox.enqueue(driver.db, t.job, {
+        payload: { n: 1 },
+        dedupeKey: 'bulk-mine',
+        tenantKey: 'org-a',
+      })) as { id: string };
+      const other = (await t.outbox.enqueue(driver.db, t.job, {
+        payload: { n: 2 },
+        dedupeKey: 'bulk-other',
+        tenantKey: 'org-b',
+      })) as { id: string };
+      const missing = Array.from(
+        { length: MAX_BULK_OPERATION_IDS - 2 },
+        (_, i) => `0190b2a0-0000-7000-8000-${i.toString().padStart(12, '0')}`,
+      );
+      const ids = [mine.id, other.id, ...missing];
+
+      const results = await t.outbox.cancelMany(ids, 'operator', { tenantKey: 'org-a' });
+
+      expect(Object.keys(results)).toEqual(ids);
+      expect(results[mine.id]).toBe('cancelled');
+      expect(results[other.id]).toBe('not_found');
+      expect(await jobRow(driver, other.id)).toMatchObject({ status: 'pending' });
+    });
+
     it('retryNow makes a waiting job due, and bulk cancel/replay report per id', async () => {
       const t = setup();
       t.state.behavior = async () => retry({ code: 'busy', after: 3_600_000 });

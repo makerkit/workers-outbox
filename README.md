@@ -965,6 +965,10 @@ await outbox.replay(jobId, { tenantKey: user.orgId }); // only if it belongs to 
 await outbox.eraseTenant(user.orgId); // deletes every job of one tenant
 ```
 
+`cancelMany` and `replayMany` accept at most 100 array entries per call, counting duplicates and
+malformed IDs. Each entry must be a string of at most 36 characters. Chunk larger administrative batches. Oversized calls reject before opening a
+database connection. A `cancelMany` reason may contain at most 2,000 characters.
+
 The optional `{ tenantKey }` scope reports out-of-scope jobs as `not_found`. Mind the difference: an omitted `tenantKey` means _any_ tenant, `null` means only jobs enqueued without one. Pass the tenant explicitly whenever an action is on a tenant's behalf.
 
 Read-only inspection lives in `./inspect`: `getJob`, `listJobs`, `countJobs`, `findJobsByCorrelationId`, `countBacklog`, `aggregateAttemptOutcomes`, plus `evaluateBacklog` to grade a backlog count against thresholds. Inspection applies `statementTimeoutMs` (default 30 s) to each SQL statement in its transaction. Configure the pool’s checkout timeout separately to bound the wait for a connection. A nonzero timeout requires a runner with `transaction()` support; pass `0` only to rely explicitly on a session-level timeout:
