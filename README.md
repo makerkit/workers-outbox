@@ -967,7 +967,7 @@ await outbox.eraseTenant(user.orgId); // deletes every job of one tenant
 
 The optional `{ tenantKey }` scope reports out-of-scope jobs as `not_found`. Mind the difference: an omitted `tenantKey` means _any_ tenant, `null` means only jobs enqueued without one. Pass the tenant explicitly whenever an action is on a tenant's behalf.
 
-Read-only inspection lives in `./inspect`: `getJob`, `listJobs`, `countJobs`, `findJobsByCorrelationId`, `countBacklog`, `aggregateAttemptOutcomes`, plus `evaluateBacklog` to grade a backlog count against thresholds. Each query runs in a read-only transaction bounded by `statementTimeoutMs` (default 30 s), so a dashboard can't hold a connection indefinitely:
+Read-only inspection lives in `./inspect`: `getJob`, `listJobs`, `countJobs`, `findJobsByCorrelationId`, `countBacklog`, `aggregateAttemptOutcomes`, plus `evaluateBacklog` to grade a backlog count against thresholds. Inspection applies `statementTimeoutMs` (default 30 s) to each SQL statement in its transaction. Configure the pool’s checkout timeout separately to bound the wait for a connection. A nonzero timeout requires a runner with `transaction()` support; pass `0` only to rely explicitly on a session-level timeout:
 
 ```ts
 import { getJob, listJobs } from '@makerkit/workers-outbox/inspect';
@@ -977,6 +977,8 @@ import { db } from './db';
 const job = await getJob(db, { id: jobId, tenantKey: user.orgId }); // null when not found
 const dead = await listJobs(db, { status: 'dead', limit: 50, statementTimeoutMs: 5_000 });
 ```
+
+Inspection sizes are rejected unless they are finite integers within the library bounds: `listJobs.limit` and `findJobsByCorrelationId.limit` are at most 1,000, `aggregateAttemptOutcomes.maxRows` is at most 1,000, and its `windowMs` is at most 90 days. The corresponding `MAX_INSPECT_*` constants are exported from `./inspect` for endpoint validation.
 
 `listJobs` defaults to oldest first. Set `order: 'desc'` for newest first; both creation time and job ID use that direction. Pass `nextCursor` back as `cursor` with the same filters and order. Drop the cursor when either changes.
 

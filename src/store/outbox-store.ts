@@ -704,8 +704,9 @@ const jobSummaryColumns = sql`j.id, j.kind, j.status, j.dedupe_key, j.tenant_key
 export async function listJobs(
   db: SqlRunner,
   input: JobFilter & { limit: number; cursor?: string | null; order?: 'asc' | 'desc' },
+  after = parseCursor(input.cursor),
 ) {
-  const after = input.cursor ? parseCursor(input.cursor) : null;
+  const { limit } = input;
   const descending = input.order === 'desc';
   const comparison = descending ? sql`<` : sql`>`;
   const direction = descending ? sql`DESC` : sql`ASC`;
@@ -719,10 +720,10 @@ export async function listJobs(
         FROM "outbox"."job" j
         WHERE ${jobFilter(input)}${afterClause}
         ORDER BY j.created_at ${direction}, j.id ${direction}
-        LIMIT ${Math.max(0, input.limit) + 1}`,
+        LIMIT ${limit + 1}`,
   );
 
-  const page = rows.slice(0, Math.max(0, input.limit)).map(toJobSummary);
+  const page = rows.slice(0, limit).map(toJobSummary);
   const last = page.at(-1);
 
   return {
@@ -761,6 +762,7 @@ export async function aggregateAttemptOutcomes(
     code?: string;
   },
 ) {
+  const { windowMs, maxRows } = input;
   const filters = sql.join(
     [
       input.kinds ? sql` AND j.kind = ANY(${textArray(input.kinds)})` : sql``,
@@ -770,17 +772,16 @@ export async function aggregateAttemptOutcomes(
     ],
     sql``,
   );
-  const maxRows = Math.max(0, input.maxRows);
 
   const rows = await queryRows<{ cutoff_ms: number; groups: AttemptOutcomeGroupRow[] }>(
     db,
     sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t),
-        w AS (SELECT (SELECT t FROM clock) - ${ms(input.windowMs)} AS cutoff),
+        w AS (SELECT (SELECT t FROM clock) - ${ms(windowMs)} AS cutoff),
         g AS (
           SELECT j.kind, j.tenant_key, a.outcome, a.code, count(*)::int AS count
           FROM "outbox"."attempt" a
           JOIN "outbox"."job" j ON j.id = a.job_id
-          WHERE a.finished_at >= (SELECT cutoff FROM w)${filters}
+          WHERE a.finished_at BETWEEN (SELECT cutoff FROM w) AND (SELECT t FROM clock)${filters}
           GROUP BY j.kind, j.tenant_key, a.outcome, a.code
           ORDER BY count DESC, j.kind, j.tenant_key NULLS FIRST, a.outcome, a.code NULLS FIRST
           LIMIT ${maxRows + 1}
@@ -898,13 +899,22 @@ function toJobSummary(row: JobSummaryRow): JobSummary {
   };
 }
 
-function parseCursor(cursor: string) {
-  const [createdAt = '', id = ''] = cursor.split('|');
-
-  if (!isUuid(id) || Number.isNaN(Date.parse(createdAt))) {
-    throw new Error(`listJobs: invalid cursor ${JSON.stringify(cursor)}`);
+export function parseCursor(cursor: string | null | undefined) {
+  if (cursor == null) return null;
+  // toISOString emits either 24 or 27 characters, followed by a separator and UUID.
+  if (typeof cursor !== 'string' || cursor.length > 64) throw new Error('listJobs: invalid cursor');
+  const separator = cursor.indexOf('|');
+  const createdAt = cursor.slice(0, separator);
+  const id = cursor.slice(separator + 1);
+  const time = Date.parse(createdAt);
+  if (
+    separator < 0 ||
+    !Number.isFinite(time) ||
+    new Date(time).toISOString() !== createdAt ||
+    !isUuid(id)
+  ) {
+    throw new Error('listJobs: invalid cursor');
   }
-
   return { createdAt, id };
 }
 
@@ -1038,13 +1048,14 @@ export async function findJobsByCorrelationId(
   db: SqlRunner,
   input: { correlationId: string; limit: number; tenantKey?: TenantScope },
 ) {
+  const { limit } = input;
   const rows = await queryRows<JobSummaryRow>(
     db,
     sql`SELECT ${jobSummaryColumns}
         FROM "outbox"."job" j
         WHERE j.correlation_id = ${input.correlationId}${tenantClause(sql`j.tenant_key`, input.tenantKey)}
         ORDER BY j.created_at DESC, j.id DESC
-        LIMIT ${Math.max(0, input.limit)}`,
+        LIMIT ${limit}`,
   );
 
   return rows.map(toJobSummary);

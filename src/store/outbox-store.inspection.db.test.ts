@@ -301,7 +301,8 @@ describe.each(testDrivers())('outbox store inspection on $name', ({ create }) =>
     it('cuts off at now − window on the finish time: older attempts are excluded, the boundary kept', async () => {
       await settleAs(dead('old'), at(0));
       await settleAs(dead('edge'), at(1));
-      await settleAs(dead('new'), at(2));
+      await settleAs(dead('new'), at(HOUR));
+      await settleAs(dead('future'), at(HOUR + 1));
 
       const result = await aggregateAttemptOutcomes(driver.db, {
         windowMs: HOUR - 1,
