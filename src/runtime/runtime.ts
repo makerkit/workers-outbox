@@ -39,6 +39,8 @@ import { classifySafely, executeHandler } from './execute-handler';
 import { sanitizeErrorMessage, type MessageRedactor } from './sanitize-message';
 import { serializeError } from './serialize-error';
 import {
+  isNudgeId,
+  readNudgeIds,
   MAX_IDS_PER_NUDGE,
   MAX_QUEUE_DELAY_SECONDS,
   type Clock,
@@ -976,12 +978,19 @@ export function createRuntime(config: RuntimeConfig) {
   ) {
     const byLane = new Map<string, string[]>();
 
+    let invalidCount = 0;
     for (const job of jobs) {
+      if (!isNudgeId(job.id)) {
+        invalidCount++;
+        continue;
+      }
       const lane = job.kind === undefined ? 'default' : (registry.laneOf(job.kind) ?? 'default');
       const ids = byLane.get(lane) ?? [];
       ids.push(job.id);
       byLane.set(lane, ids);
     }
+
+    if (invalidCount > 0) emit({ type: 'nudge_invalid_ids', count: invalidCount });
 
     for (const [lane, ids] of byLane) {
       await nudgeLane(lane, ids, delaySeconds, via);
@@ -1089,15 +1098,19 @@ export function createRuntime(config: RuntimeConfig) {
     options: { deadlineAt?: number } = {},
   ) {
     const report = emptyReport();
-    const unique = [...new Set(ids)];
+
+    const validatedIds = readNudgeIds(ids);
+    if (!validatedIds) {
+      throw new Error(
+        `processNudge: ids must contain 1–${MAX_IDS_PER_NUDGE} UUIDs of 36 characters each`,
+      );
+    }
+
+    const unique = [...new Set(validatedIds.map((id) => id.toLowerCase()))];
     const started = clock.nowMs();
     // The budget's own window, and never past the invocation's.
     const deadlineAt = Math.min(started + budget.deadlineMs, options.deadlineAt ?? Infinity);
     const laneCount = Math.min(config.lanes, unique.length);
-
-    if (unique.length === 0) {
-      return report;
-    }
 
     const renudge: string[] = [];
     // Reserved before the claim's await, so parallel lanes can't overshoot maxJobs.

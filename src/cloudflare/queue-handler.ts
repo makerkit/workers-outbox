@@ -36,6 +36,7 @@ export interface QueueHandlerOptions {
 export { DEFAULT_INVOCATION_BUDGET_MS };
 
 const DEFAULT_DRAIN_BUDGET: Budget = { maxJobs: 50, deadlineMs: 45_000 };
+const MAX_RECEIVED_ID_SAMPLE = 5;
 
 export const messageRetryDelaySeconds = (attempts: number) =>
   Math.min(300, 5 * 2 ** Math.max(0, attempts - 1));
@@ -117,7 +118,8 @@ export function createQueueHandler<Env, Ctx = unknown>(
       runtime.emit({
         type: 'message_received',
         messageType: body.type,
-        ids: body.type === 'nudge' ? body.ids : [],
+        idCount: body.type === 'nudge' ? body.ids.length : 0,
+        ids: body.type === 'nudge' ? body.ids.slice(0, MAX_RECEIVED_ID_SAMPLE) : [],
         attempts: message.attempts,
       });
 

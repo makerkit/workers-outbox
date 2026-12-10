@@ -1285,10 +1285,15 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
         events: recorded.sink,
       });
 
-      await outbox.nudge(['a']);
+      await outbox.nudge(['0190b2a0-0000-7000-8000-000000000001']);
 
       expect(recorded.of('nudge_skipped')).toEqual([
-        { type: 'nudge_skipped', ids: ['a'], lane: 'default', reason: 'no_queue' },
+        {
+          type: 'nudge_skipped',
+          ids: ['0190b2a0-0000-7000-8000-000000000001'],
+          lane: 'default',
+          reason: 'no_queue',
+        },
       ]);
     });
 
@@ -1308,7 +1313,10 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
         events: recorded.sink,
         queue,
       });
-      const ids = Array.from({ length: 150 }, (_, i) => `id-${i}`);
+      const ids = Array.from(
+        { length: 150 },
+        (_, i) => `0190b2a0-0000-7000-8000-${i.toString(16).padStart(12, '0')}`,
+      );
 
       await outbox.nudge(ids);
 
@@ -1334,7 +1342,7 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
         },
       });
 
-      await expect(outbox.nudge(['a'])).resolves.toBeUndefined();
+      await expect(outbox.nudge(['0190b2a0-0000-7000-8000-000000000001'])).resolves.toBeUndefined();
       expect(recorded.of('nudge_failed')).toHaveLength(1);
     });
 
@@ -1358,8 +1366,8 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
         queue: recordingQueue({ fail: () => new Error('x') }).queue,
       });
 
-      await expect(ok1.nudge(['a'])).resolves.toBeUndefined();
-      await expect(bad.nudge(['a'])).resolves.toBeUndefined();
+      await expect(ok1.nudge(['0190b2a0-0000-7000-8000-000000000001'])).resolves.toBeUndefined();
+      await expect(bad.nudge(['0190b2a0-0000-7000-8000-000000000001'])).resolves.toBeUndefined();
     });
   });
 

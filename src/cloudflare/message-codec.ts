@@ -1,4 +1,4 @@
-import type { OutboxMessage } from '../runtime/types';
+import { readNudgeIds, type OutboxMessage } from '../runtime/types';
 
 const MAX_BODY_PREVIEW = 500;
 
@@ -19,10 +19,10 @@ export function decodeMessage(body: unknown): DecodedMessage {
   }
 
   if (candidate['type'] === 'nudge') {
-    const ids = candidate['ids'];
+    const ids = readNudgeIds(candidate['ids']);
 
-    if (Array.isArray(ids) && ids.length > 0 && ids.every((id) => typeof id === 'string')) {
-      return { ok: true, message: { v: 1, type: 'nudge', ids: ids as string[] } };
+    if (ids) {
+      return { ok: true, message: { v: 1, type: 'nudge', ids } };
     }
 
     return reject('malformed', body);
@@ -39,15 +39,27 @@ function reject(reason: 'malformed' | 'unknown_version', body: unknown): Decoded
   return { ok: false, reason, body: previewBody(body) };
 }
 
-/** A message body as bounded text for an event: its JSON form, or its string form if it has none. */
+/** Diagnostics only inspect bounded envelope fields, including on the DLQ path. */
 export function previewBody(body: unknown) {
-  let text: string;
+  if (typeof body === 'string')
+    return JSON.stringify(body.slice(0, MAX_BODY_PREVIEW)).slice(0, MAX_BODY_PREVIEW);
+  if (body === null || typeof body === 'number' || typeof body === 'boolean')
+    return JSON.stringify(body);
+  if (typeof body !== 'object') return `[${typeof body}]`;
+  if (Array.isArray(body)) return `[array length=${body.length}]`;
 
-  try {
-    text = JSON.stringify(body) ?? String(body);
-  } catch {
-    text = String(body);
+  const envelope = body as Record<string, unknown>;
+  const short = (value: unknown) => (typeof value === 'string' ? value.slice(0, 64) : undefined);
+  const ids = envelope.ids;
+  const sample: (string | undefined)[] = [];
+  if (Array.isArray(ids)) {
+    for (let index = 0; index < Math.min(ids.length, 5); index++) sample.push(short(ids[index]));
   }
-
-  return text.slice(0, MAX_BODY_PREVIEW);
+  return JSON.stringify({
+    v: typeof envelope.v === 'number' ? envelope.v : short(envelope.v),
+    type: short(envelope.type),
+    lane: short(envelope.lane),
+    idCount: Array.isArray(ids) ? ids.length : undefined,
+    ids: Array.isArray(ids) ? sample : undefined,
+  }).slice(0, MAX_BODY_PREVIEW);
 }
