@@ -51,4 +51,17 @@ describe('serializeError', () => {
       message: 'object thrown',
     });
   });
+
+  it('keeps diagnostics safe for unprintable values and throwing Error getters', () => {
+    expect(serializeError(Object.create(null))).toEqual({
+      name: 'NonError',
+      message: '[unprintable]',
+    });
+    const error = Object.defineProperty(new Error('failure'), 'stack', {
+      get() {
+        throw new Error('stack unavailable');
+      },
+    });
+    expect(serializeError(error)).toEqual({ name: 'Error', message: 'failure' });
+  });
 });

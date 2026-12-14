@@ -110,3 +110,13 @@ const init: OutboxMigration = {
 };
 
 export const OUTBOX_MIGRATIONS: readonly OutboxMigration[] = [init];
+
+/** Opt in after 0001_init. Existing installations may already have a subset of these indexes. */
+export const OUTBOX_PERFORMANCE_MIGRATION: OutboxMigration = {
+  id: '0002_performance_indexes',
+  statements: [
+    `CREATE INDEX IF NOT EXISTS "job_created_idx" ON "outbox"."job" ("created_at", "id")`,
+    `CREATE INDEX IF NOT EXISTS "job_recovery_idx" ON "outbox"."job" (GREATEST("leased_until", "updated_at"), "leased_until", "id") WHERE "status" = 'processing'`,
+    `CREATE INDEX IF NOT EXISTS "job_kind_due_idx" ON "outbox"."job" ("kind", COALESCE("next_attempt_at", "available_at"), "created_at", "id") WHERE "status" IN (${claimable})`,
+  ],
+};

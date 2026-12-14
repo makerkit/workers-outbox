@@ -4,7 +4,7 @@ import type { Client, Pool, PoolClient } from 'pg';
 
 import { entityKind } from 'drizzle-orm';
 
-import { guardPgClient, isGuardedPgClient } from './guard-client';
+import { guardPgClient, isGuardedPgClient, pgClientIdentity } from './guard-client';
 
 type Work<Tx, R> = (tx: Tx) => Promise<R>;
 type Transactional<Tx> = { transaction<R>(work: Work<Tx, R>): Promise<R> };
@@ -23,10 +23,12 @@ function pgSession<Tx>(db: unknown) {
 async function withGuardedSession<Tx, R>(
   session: PgSession<Tx>,
   run: (scoped: PgSession<Tx>) => Promise<R>,
+  savepoint = false,
 ) {
   const driver = session.client;
   const pooled = 'totalCount' in driver;
   const client = pooled ? await driver.connect() : driver;
+  const cleanup = { rolledBack: false };
   let discarded: Promise<void> | undefined;
   const discard = () => {
     if (!discarded) {
@@ -40,9 +42,17 @@ async function withGuardedSession<Tx, R>(
   client.on('error', onError);
   try {
     const scoped: PgSession<Tx> = Object.create(session, {
-      client: { value: guardPgClient(client, discard) },
+      client: { value: guardPgClient(client, discard, cleanup) },
     });
     return await run(scoped);
+  } catch (error) {
+    // A logger or adapter can fail before ROLLBACK ever reaches the query guard.
+    // Require a confirmed rollback even on pg versions without a status API.
+    // The outer transaction owns a savepoint's cleanup and must remain usable.
+    if (!savepoint && !discarded && !cleanup.rolledBack) {
+      await discard().catch(() => undefined);
+    }
+    throw error;
   } finally {
     client.off('error', onError);
     if (pooled && !discarded) (client as PoolClient).release();
@@ -180,28 +190,61 @@ export function hasStockTransaction(db: object) {
   return false;
 }
 
-export function producerTransaction<Tx, R>(db: Transactional<Tx>, work: Work<Tx, R>): Promise<R> {
+const activeClients = new WeakSet<object>();
+
+export async function producerTransaction<Tx, R>(
+  db: Transactional<Tx>,
+  work: Work<Tx, R>,
+): Promise<R> {
   const session = pgSession<Tx>(db);
   if (!session) return delegatedTransaction(db, work);
+  const client = session.client;
+  const savepoint = Object.getPrototypeOf(db)?.constructor?.[entityKind] === 'NodePgTransaction';
+  // BEGIN on an already active client can let a second producer commit the first.
+  // Pools allocate a separate checkout. Nested transactions have their own savepoint.
+  const exclusive =
+    !savepoint && client && !('totalCount' in client) ? pgClientIdentity(client) : undefined;
+  if (exclusive) {
+    if (activeClients.has(exclusive)) {
+      throw new Error('outbox: overlapping transactions require a pool or separate clients');
+    }
+    activeClients.add(exclusive);
+  }
+  try {
+    return await runTransaction(db, session, work, savepoint);
+  } finally {
+    if (exclusive) activeClients.delete(exclusive);
+  }
+}
+
+function runTransaction<Tx, R>(
+  db: Transactional<Tx>,
+  session: PgSession<Tx>,
+  work: Work<Tx, R>,
+  savepoint: boolean,
+) {
   if (borrowedGuards.has(session)) return delegatedTransaction(db, work, session);
   if (typeof session.client?.query !== 'function' || isGuardedPgClient(session.client))
     return db.transaction(work);
   // A node-pg transaction starts its savepoint through this.session directly.
   // Scope that receiver so the outer transaction keeps ownership of its client.
   const prototype = Object.getPrototypeOf(db);
-  if (
-    prototype?.constructor?.[entityKind] === 'NodePgTransaction' &&
-    db.transaction === prototype.transaction
-  ) {
-    return withGuardedSession(session, (scoped) => {
-      const nested: Transactional<Tx> = Object.create(db, { session: { value: scoped } });
-      return nested.transaction(work);
-    });
+  if (savepoint && db.transaction === prototype.transaction) {
+    return withGuardedSession(
+      session,
+      (scoped) => {
+        const nested: Transactional<Tx> = Object.create(db, { session: { value: scoped } });
+        return nested.transaction(work);
+      },
+      true,
+    );
   }
 
   if (hasStockTransaction(db)) {
     return withGuardedSession(session, (scoped) => scoped.transaction(work));
   }
-  if (!('totalCount' in session.client)) return delegatedTransaction(db, work, session);
+  // A bound top-level method still starts its own transaction, also on a
+  // checked-out client. Require the same confirmed rollback as the stock path.
+  if (savepoint) return delegatedTransaction(db, work, session);
   return routedTransaction(db, session, work);
 }

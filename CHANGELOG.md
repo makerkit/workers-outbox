@@ -1,12 +1,50 @@
 # Changelog
 
-## 0.0.6 — 2026-12-06
+## 0.0.6 — 2026-12-14
 
-### Fixes
+### Upgrade notes
 
-- Available consumer lanes start work immediately and release connections independently, so a smaller PostgreSQL pool can still make progress.
-- Successful single and bulk replays notify the relevant queue after releasing the database connection. Queue delays stay within the remaining action budget and preserve the replay result.
-- Cloudflare queue handlers reject job budgets that cannot make progress.
+- **No database migration is required.** `0001_init` is unchanged. For large backlogs, `./sql` exports one optional `OUTBOX_PERFORMANCE_MIGRATION` (`0002_performance_indexes`). It adds indexes for cross-status listings, recovery with stalled hooks and single-kind claims. It skips existing index names and stays outside `OUTBOX_MIGRATIONS`.
+- Await every scoped enqueue in transactions and schedules. Returning with enqueues still pending rolls the transaction back.
+- Await pending enqueues before opening a savepoint. A failed savepoint cleanup aborts the outer transaction even if the callback catches the error.
+- Inspection requires a runner with `transaction()` for the default 30-second statement timeout. Use `statementTimeoutMs: 0` only with a separate session timeout. Inspection pages and aggregates are capped at 1,000 rows and the aggregate window at 90 days.
+- Tenant, deduplication and correlation keys reject NUL and unpaired Unicode surrogates. Use a pool for concurrent producers. Overlapping transactions on the same identifiable node-postgres client are rejected.
+- Handlers with schedules require at least one second after recovery and handoff reserves. Allow at least 11 seconds for recovery and a full lease for each cron-only kind in the sweep or a reserved slice. Invalid queue deadlines, retention durations and batch bounds are rejected at construction.
+- Recovery now attempts up to 5,000 expired leases per tick in pages of 50, within 120 seconds by default. Set `recoveryLimit: 50` to retain the previous cap. Watch `recoveryReachedLimit` and `recoveryReachedDeadline` on `sweep_finished`.
+- TypeScript requires the services declared by every typed job, including in registries that also contain jobs without dependencies. A job with alternative dependency types accepts any complete alternative.
+
+### Transactions and operator actions
+
+- Uncertain rollback discards the producer checkout, including on bound Drizzle clients. A rolled-back savepoint blocks delayed inserts and drops its notifications and schedule counts. Retried transaction callbacks announce only the committed attempt.
+- Producer and manual notifications share a 10-second budget per call, capped by `operationTimeoutMs`. Handler continuations reuse their own session for optional recording. Operator cleanup respects the remaining deadline and preserves committed results.
+- Retention skips locked jobs to avoid deadlocking with tenant erasure or replay.
+- A scoped enqueue still validating after a sibling rejects in `Promise.all` can no longer insert a job after rollback.
+- Tenant erasure fills batches even when retention cleanup wins a row lock. Concurrent cancel, replay and retry actions use the locked job state. Inspection reads the job and its attempt history in one snapshot.
+- Replays and `retryNow` release their connection before notifying the queue. A failed or timed-out notification preserves the committed result.
+- Enqueue measures delay from the insert statement. Millisecond rounding keeps immediate jobs due and preserves minimum delays. Future-job claims and duplicate lookups use tighter index bounds.
+
+### Scheduling and delivery
+
+- Each schedule callback receives a separate timestamp. The scheduler attempts every due transaction before sending notifications and subtracts elapsed time from deferred delays. All deferred sends for one tick share a 10-second limit, reduced by `operationTimeoutMs` or an earlier schedule deadline.
+- Available consumer lanes start work and release connections independently. Handoff shares time across queues. Expired batches stop opening connections, and long batches forward remaining IDs together once no kind fits.
+- The default sweep expands for long jobs without a queue. Recovery replaces retired connections and rotates stalled hooks behind other expired leases across ticks.
+- Handoff shares one checkout across queue routes. Recovery loads hook metadata one lease at a time and counts committed transitions even if a later page fails.
+- Version redirects refresh the handoff cooldown and back off from 5 seconds to 15 minutes, capped at the earliest version gate expiry in the batch.
+
+### Settlement and retries
+
+- The PostgreSQL connector classifies handshake timeouts as transient. Settlement checks the durable attempt after an unknown `40003` outcome.
+- An explicit handler transaction checks for expiry before returning to Drizzle. SQL already sent can still commit after timeout. Use `ok({ commit })` for atomic completion writes.
+- Transient checkout failures share the settlement retry budget. Provider socket errors no longer trigger unnecessary database reconnects. A classifier can supply one compensating commit.
+- The widest sticky retry allowance persists until replay. Transition events report the effective attempt budget.
+- The handler code `lease_expired` maps to `handler_lease_expired` and follows ordinary retry rules. NUL characters in codes or cancellation reasons no longer prevent settlement.
+- Rejected event sinks, unprintable errors and failed redaction no longer interrupt processing.
+
+### Types and testing
+
+- Packed operator, schema and testing types work with Drizzle 0.45.0 and 1.0.0-rc.4. The peer range explicitly includes that release candidate. CI installs, compiles and runs a consumer against both versions with normal peer validation.
+- `runUntilIdle` supports ten-minute jobs, steps past exact lease expiry and advances the test clock only for registered kinds, respecting version gates.
+- The README clarifies when cleanup and tenant erasure release deduplication keys.
 
 ## 0.0.5 — 2026-11-19
 

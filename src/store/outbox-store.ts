@@ -5,6 +5,7 @@ import type { ClaimableKind } from '../core/registry';
 import type { AttemptOutcome, AttemptTrigger, JobStatus } from '../core/status';
 import type { Transition } from '../core/transition';
 
+import { persistableText } from '../core/outcome';
 import { TERMINAL_STATUSES } from '../core/status';
 import { isUuid } from '../core/uuid';
 import { queryRows, type SqlRunner } from '../drizzle/catalog';
@@ -31,13 +32,13 @@ export interface ClaimedJob {
 
 export type ClaimByIdResult =
   | { id: string; result: 'claimed'; job: ClaimedJob }
+  | { id: string; result: 'newer_version'; gateRemainingMs: number }
   | {
       id: string;
       result:
         | 'not_found'
         | 'unregistered_kind'
         | 'over_budget'
-        | 'newer_version'
         | 'terminal'
         | 'leased'
         | 'not_due'
@@ -77,7 +78,7 @@ export interface KindFilter extends ClaimableKind {
 }
 
 /** A claim whose lease ran out: recovery settles it without reading the payload. */
-export type ExpiredLease = Omit<ClaimedJob, 'payload'>;
+export type ExpiredLease = Omit<ClaimedJob, 'payload' | 'metadata'>;
 
 /** `undefined` = every tenant, `null` = untenanted only; out-of-scope jobs read as `not_found`. */
 export type TenantScope = string | null | undefined;
@@ -97,6 +98,18 @@ const dbNow = (now: Date | null) =>
 
 const ms = (value: number) => sql`(${Math.round(value)}::bigint * interval '1 millisecond')`;
 
+// timestamp(3) rounds to the nearest millisecond. A fast consumer can arrive before a
+// rounded-up immediate job, while a rounded-down delay would make a job eligible early.
+const floorMs = (time: SQL) => sql`date_trunc('milliseconds', ${time})`;
+
+function dueAt(time: SQL, delayMs: number) {
+  if (delayMs === 0) return floorMs(time);
+
+  // PostgreSQL timestamps have microsecond precision. Round up, preserving exact milliseconds.
+  const start = floorMs(sql`${time} + interval '999 microseconds'`);
+  return sql`${start} + ${ms(Math.ceil(delayMs))}`;
+}
+
 const jsonb = (value: unknown) => sql`${JSON.stringify(value)}::jsonb`;
 
 const arrayLiteral = (values: readonly string[]) =>
@@ -104,14 +117,33 @@ const arrayLiteral = (values: readonly string[]) =>
 
 const textArray = (values: readonly string[]) => sql`${arrayLiteral(values)}::text[]`;
 
+// Equality lets PostgreSQL use the remaining keys of a kind-leading index for ordering.
+// Multiple kinds still compete globally by due time, regardless of their registration order.
+const dueKinds = (kinds: readonly string[]) =>
+  kinds.length === 1 ? sql`j.kind = ${kinds[0]}` : sql`j.kind = ANY(${textArray(kinds)})`;
+
 const uuidArray = (values: readonly string[]) => sql`${arrayLiteral(values)}::uuid[]`;
+
+// UTF-8 encoders replace unpaired surrogates with U+FFFD. Reject the lossy
+// conversion on reads and writes so two distinct identities cannot alias.
+function identity<T extends string | null>(field: string, value: T): T {
+  if (
+    value !== null &&
+    (typeof value !== 'string' || value.includes('\0') || /[\ud800-\udfff]/u.test(value))
+  ) {
+    throw new Error(`outbox: ${field} must be well-formed Unicode without NUL`);
+  }
+  return value;
+}
 
 const tenantClause = (column: SQL, tenantKey: TenantScope) => {
   if (tenantKey === undefined) {
     return sql``;
   }
 
-  return tenantKey === null ? sql` AND ${column} IS NULL` : sql` AND ${column} = ${tenantKey}`;
+  return tenantKey === null
+    ? sql` AND ${column} IS NULL`
+    : sql` AND ${column} = ${identity('tenantKey', tenantKey)}`;
 };
 
 /** float8 epoch ms: every driver returns it as a number. */
@@ -122,8 +154,17 @@ const toDate = (value: number | null) => (value === null ? null : new Date(value
 const kindsTable = (kinds: readonly KindFilter[]) =>
   sql`jsonb_to_recordset(${jsonb(kinds.map((k) => ({ kind: k.kind, lease_ms: k.leaseMs, fits: k.fits })))}) AS k(kind text, lease_ms bigint, fits boolean)`;
 
+// The expression bounds job_claim_due_idx even when the whole queue is in the future.
+// Keep the status branches for the per-kind indexes. Pending jobs clear next_attempt_at.
 const isDue = (alias: SQL) =>
-  sql`((${alias}.status = 'pending' AND ${alias}.available_at <= (SELECT t FROM clock)) OR (${alias}.status = 'retrying' AND ${alias}.next_attempt_at <= (SELECT t FROM clock)))`;
+  sql`(COALESCE(${alias}.next_attempt_at, ${alias}.available_at) <= (SELECT t FROM clock)
+       AND ((${alias}.status = 'pending' AND ${alias}.available_at <= (SELECT t FROM clock))
+         OR (${alias}.status = 'retrying' AND ${alias}.next_attempt_at <= (SELECT t FROM clock))))`;
+
+// Match both keys of the expression index. Keep the null-safe comparison for legacy empty tenants.
+const dedupeMatch = (dedupeKey: string, tenantKey: string | null) =>
+  sql`COALESCE(tenant_key, '') = COALESCE(${identity('tenantKey', tenantKey)}::text, '')
+      AND dedupe_key = ${identity('dedupeKey', dedupeKey)} AND tenant_key IS NOT DISTINCT FROM ${tenantKey}`;
 
 // A dedupe-race loser inserts nothing; the follow-up SELECT (fresh READ COMMITTED snapshot) sees
 // the winner. Under REPEATABLE READ+ Postgres raises 40001 for the caller's retry instead.
@@ -136,17 +177,23 @@ export async function insertJob(
       }),
   now: Date | null,
 ) {
+  identity('dedupeKey', job.dedupeKey);
+  identity('tenantKey', job.tenantKey);
+  identity('correlationId', job.correlationId);
   const wire =
     'wire' in job
       ? job.wire
       : { payload: JSON.stringify(job.payload), metadata: JSON.stringify(job.metadata) };
+  // now() can predate this enqueue by the entire business transaction.
+  const enqueuedAt = now === null ? sql`statement_timestamp()` : dbNow(now);
+  const createdAt = floorMs(enqueuedAt);
   const inserted = await queryRows<{ id: string; kind: string; tenant_key: string | null }>(
     tx,
     sql`INSERT INTO "outbox"."job" (id, kind, dedupe_key, payload, tenant_key, correlation_id, metadata, min_version_ms, available_at, created_at, updated_at)
         VALUES (${job.id}, ${job.kind}, ${job.dedupeKey}, ${wire.payload}::jsonb, ${job.tenantKey}, ${job.correlationId},
-                ${wire.metadata}::jsonb, ${job.minVersionMs ?? null}::bigint, ${dbNow(now)} + ${ms(job.delayMs)}, ${dbNow(now)}, ${dbNow(now)})
+                ${wire.metadata}::jsonb, ${job.minVersionMs ?? null}::bigint, ${dueAt(enqueuedAt, job.delayMs)}, ${createdAt}, ${createdAt})
         ON CONFLICT ((COALESCE(tenant_key, '')), dedupe_key) DO NOTHING
-        RETURNING id, kind, tenant_key`,
+        RETURNING id, kind, tenant_key, now() AS read_at`,
   );
 
   const created = inserted[0];
@@ -162,7 +209,7 @@ export async function insertJob(
     read_at: unknown;
   }>(
     tx,
-    sql`SELECT id, kind, tenant_key, now() AS read_at FROM "outbox"."job" WHERE dedupe_key = ${job.dedupeKey} AND tenant_key IS NOT DISTINCT FROM ${job.tenantKey}`,
+    sql`SELECT id, kind, tenant_key, now() AS read_at FROM "outbox"."job" WHERE ${dedupeMatch(job.dedupeKey, job.tenantKey)}`,
   );
 
   const row = existing[0];
@@ -201,7 +248,7 @@ export async function claimDue(
         k AS (SELECT * FROM ${kindsTable(claimable)}),
         picked AS (
           SELECT j.id FROM "outbox"."job" j
-          WHERE j.kind = ANY(${textArray(claimable.map((k) => k.kind))}) AND ${isDue(sql`j`)}${tenantClause(sql`j.tenant_key`, input.tenantKey)}${versionClause(sql`j`, input.version)}
+          WHERE ${dueKinds(claimable.map((k) => k.kind))} AND ${isDue(sql`j`)}${tenantClause(sql`j.tenant_key`, input.tenantKey)}${versionClause(sql`j`, input.version)}
           ORDER BY COALESCE(j.next_attempt_at, j.available_at), j.created_at, j.id
           LIMIT ${input.limit}
           FOR UPDATE SKIP LOCKED
@@ -235,9 +282,15 @@ export async function claimByIds(
     return [...invalid, ...valid.map((id) => ({ id, result: 'not_found' as const }))];
   }
 
+  // Return the time to expiry on the database clock, so redirect backoff can
+  // stop at the gate without relying on the worker and database clocks agreeing.
+  const gateRemaining = input.version
+    ? epochMs(sql`j.created_at + ${ms(input.version.gateMs)} - (SELECT t FROM clock)`)
+    : sql`NULL`;
   const rows = await queryRows<
     ClaimedRow & {
       req_id: string;
+      gate_remaining_ms: number;
       result: Exclude<ClaimByIdResult['result'], 'claimed'> | 'claimed';
     }
   >(
@@ -252,7 +305,7 @@ export async function claimByIds(
           FOR UPDATE OF j SKIP LOCKED
         ),
         ${claimAndOpenAttempt(input.leaseToken, 'nudge')}
-        SELECT req.id::text AS req_id,
+        SELECT req.id::text AS req_id, ${gateRemaining} AS gate_remaining_ms,
           CASE
             WHEN c.id IS NOT NULL THEN 'claimed'
             WHEN j.id IS NULL THEN 'not_found'
@@ -273,11 +326,15 @@ export async function claimByIds(
 
   return [
     ...invalid,
-    ...rows.map((row): ClaimByIdResult =>
-      row.result === 'claimed'
-        ? { id: row.req_id, result: 'claimed', job: toClaimedJob(row) }
-        : { id: row.req_id, result: row.result },
-    ),
+    ...rows.map((row): ClaimByIdResult => {
+      if (row.result === 'claimed') {
+        return { id: row.req_id, result: row.result, job: toClaimedJob(row) };
+      }
+      if (row.result === 'newer_version') {
+        return { id: row.req_id, result: row.result, gateRemainingMs: row.gate_remaining_ms };
+      }
+      return { id: row.req_id, result: row.result };
+    }),
   ];
 }
 
@@ -300,7 +357,8 @@ export async function settleJob(
   // Absent = keep the row's episode: only replay ends one.
   const stickyCode = failure?.stickyCode ?? null;
   const reason = t.to === 'dead' || t.to === 'cancelled' ? t.reason : null;
-  const delayMs = t.to === 'retrying' ? t.delayMs : 0;
+  const nextAttempt =
+    t.to === 'retrying' ? dueAt(sql`(SELECT t FROM clock)`, t.delayMs) : sql`NULL`;
   const finishes = t.to !== 'retrying';
   const expiredClause = input.requireExpiredLease
     ? sql` AND leased_until < (SELECT t FROM clock)`
@@ -316,7 +374,7 @@ export async function settleJob(
             leased_until = NULL,
             finished_attempts = finished_attempts + 1,
             spent_attempts = spent_attempts + ${t.attemptOutcome === 'lease_expired' ? 0 : 1},
-            next_attempt_at = ${t.to === 'retrying' ? sql`(SELECT t FROM clock) + ${ms(delayMs)}` : sql`NULL`},
+            next_attempt_at = ${nextAttempt},
             code_streak = ${codeStreak},
             sticky_code = COALESCE(${stickyCode}, sticky_code),
             last_error_code = COALESCE(${code}, last_error_code),
@@ -409,6 +467,8 @@ export async function listExpiredLeases(
     now: Date | null;
     kinds?: readonly string[];
     version?: VersionGate;
+    skipIds?: readonly string[];
+    rotate?: boolean;
   },
 ) {
   if (input.kinds?.length === 0 || input.limit < 1) {
@@ -416,29 +476,38 @@ export async function listExpiredLeases(
   }
 
   const kindClause = input.kinds ? sql` AND kind = ANY(${textArray(input.kinds)})` : sql``;
-
-  const rows = await queryRows<{
-    id: string;
-    kind: string;
-    lease_token: string;
-    spent_attempts: number;
-    code_streak: number;
-    last_error_code: string | null;
-    sticky_code: string | null;
-    tenant_key: string | null;
-    correlation_id: string | null;
-    metadata: Record<string, unknown>;
-    started_attempts: number;
-  }>(
-    db,
-    sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t)
+  const skipped = input.skipIds?.length ? sql` AND id <> ALL(${uuidArray(input.skipIds)})` : sql``;
+  const page = (order: SQL) =>
+    queryRows<{
+      id: string;
+      kind: string;
+      lease_token: string;
+      spent_attempts: number;
+      code_streak: number;
+      last_error_code: string | null;
+      sticky_code: string | null;
+      tenant_key: string | null;
+      correlation_id: string | null;
+      started_attempts: number;
+      rotated: boolean;
+    }>(
+      db,
+      sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t)
         SELECT id, kind, lease_token, spent_attempts, code_streak, last_error_code, sticky_code,
-               tenant_key, correlation_id, metadata, started_attempts
+               tenant_key, correlation_id, started_attempts, updated_at > leased_until AS rotated
         FROM "outbox"."job" j
-        WHERE status = 'processing' AND leased_until < (SELECT t FROM clock)${kindClause}${versionClause(sql`j`, input.version)}
-        ORDER BY leased_until
-        LIMIT ${input.limit}`,
-  );
+        WHERE status = 'processing' AND leased_until < (SELECT t FROM clock)${kindClause}${versionClause(sql`j`, input.version)}${skipped}
+        ORDER BY ${order}
+        LIMIT ${input.limit}
+        FOR UPDATE SKIP LOCKED`,
+    );
+
+  // Rotation only moves a lease later. If none of the oldest leases moved, no later
+  // lease can displace them. Keep that common path on the standard expiry index.
+  let rows = await page(sql`leased_until`);
+  if (input.rotate && rows.some((row) => row.rotated)) {
+    rows = await page(sql`GREATEST(leased_until, updated_at), leased_until, id`);
+  }
 
   return rows.map((row): ExpiredLease => ({
     id: row.id,
@@ -450,9 +519,30 @@ export async function listExpiredLeases(
     stickyCode: row.sticky_code,
     tenantKey: row.tenant_key,
     correlationId: row.correlation_id,
-    metadata: row.metadata,
     attemptNo: row.started_attempts,
   }));
+}
+
+/**
+ * Rotate this expired lease behind its peers before entering a recovery hook that might hang.
+ * Autocommit independently of settlement. Neither eligibility nor fencing uses updated_at.
+ */
+export async function markRecoveryAttempt(db: SqlRunner, lease: ExpiredLease, now: Date | null) {
+  // Only the hook needs decoded metadata. Fetch one job on the already-required
+  // rotation write so neither listing retains a page of expanded JSON objects.
+  const rows = await queryRows<{ metadata: Record<string, unknown> }>(
+    db,
+    sql`
+    UPDATE "outbox"."job" SET updated_at = GREATEST(
+      GREATEST(updated_at, leased_until) + interval '1 millisecond', ${dbNow(now)})
+    WHERE id IN (
+      SELECT id FROM "outbox"."job"
+      WHERE id = ${lease.id} AND lease_token = ${lease.leaseToken}
+        AND leased_until < ${dbNow(now)} AND status = 'processing'
+      FOR UPDATE SKIP LOCKED
+    ) RETURNING metadata`,
+  );
+  return rows[0]?.metadata;
 }
 
 /** A job mid-attempt is `in_flight`: its worker owns it until it settles. */
@@ -473,7 +563,7 @@ export async function cancelJob(
   const match =
     'id' in input.ref
       ? sql`id = ${input.ref.id}`
-      : sql`dedupe_key = ${input.ref.dedupeKey} AND tenant_key IS NOT DISTINCT FROM ${input.ref.tenantKey}`;
+      : dedupeMatch(input.ref.dedupeKey, input.ref.tenantKey);
 
   const [row] = await updateMatching(db, {
     match,
@@ -526,13 +616,14 @@ export async function deleteFinishedJobs(
              OR (status IN ('dead', 'cancelled') AND finished_at < (SELECT t FROM clock) - ${ms(input.terminalRetentionMs)}))${kindClause}`;
   const rows = await queryRows<{ deleted: number }>(
     db,
-    // The predicate is repeated on the DELETE: under READ COMMITTED a row replayed while the
-    // DELETE waited on its lock is re-checked against these columns, not just its id.
+    // Skip rows held by replay or tenant erasure before counting the batch. Waiting
+    // here could take the same locks as erasure in the opposite order.
     sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t),
         doomed AS (
           SELECT id FROM "outbox"."job"
           WHERE ${expired}
           LIMIT ${input.batch}
+          FOR UPDATE SKIP LOCKED
         ),
         deleted AS (DELETE FROM "outbox"."job" WHERE id IN (SELECT id FROM doomed) AND ${expired} RETURNING 1)
         SELECT count(*)::int AS deleted FROM deleted`,
@@ -555,7 +646,7 @@ export async function hasDueJobs(
     db,
     sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t)
         SELECT EXISTS (
-          SELECT 1 FROM "outbox"."job" j WHERE j.kind = ANY(${textArray(claimable.map((k) => k.kind))}) AND ${isDue(sql`j`)}${versionClause(sql`j`, input.version)}
+          SELECT 1 FROM "outbox"."job" j WHERE ${dueKinds(claimable.map((k) => k.kind))} AND ${isDue(sql`j`)}${versionClause(sql`j`, input.version)}
         ) AS due`,
   );
 
@@ -582,7 +673,7 @@ export async function listDueJobIds(
     db,
     sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t)
         SELECT j.id FROM "outbox"."job" j
-        WHERE j.kind = ANY(${textArray(input.kinds)}) AND ${isDue(sql`j`)}
+        WHERE ${dueKinds(input.kinds)} AND ${isDue(sql`j`)}
           AND (j.nudge_sent_at IS NULL OR j.nudge_sent_at <= (SELECT t FROM clock) - ${ms(input.nudgeCooldownMs)})${tenantClause(sql`j.tenant_key`, input.tenantKey)}${versionClause(sql`j`, input.version)}
         ORDER BY COALESCE(j.next_attempt_at, j.available_at), j.created_at, j.id
         LIMIT ${input.limit}`,
@@ -695,7 +786,7 @@ const jobFilter = (filter: JobFilter) => sql`TRUE
   ${optional(filter.status, (value) => sql` AND j.status = ${value}`)}
   ${optional(filter.kind, (value) => sql` AND j.kind = ${value}`)}
   ${tenantClause(sql`j.tenant_key`, filter.tenantKey)}
-  ${optional(filter.dedupeKey, (value) => sql` AND j.dedupe_key = ${value}`)}
+  ${optional(filter.dedupeKey, (value) => sql` AND j.dedupe_key = ${identity('dedupeKey', value)}`)}
   ${optional(filter.terminalReason, (value) => sql` AND j.terminal_reason = ${value}`)}
   ${optional(filter.createdAtOrAfter, (value) => sql` AND j.created_at >= ${value.toISOString()}::timestamptz`)}
   ${optional(filter.createdAfter, (value) => sql` AND j.created_at > ${value.toISOString()}::timestamptz`)}
@@ -817,10 +908,15 @@ export async function aggregateAttemptOutcomes(
   };
 }
 
-/** Only waiting jobs are stamped: bookkeeping must never wait on a claimed row's settle lock. */
+/** Stamp only waiting, unlocked jobs. A forwarded batch can contain IDs currently being claimed. */
 export async function recordNudgeResult(
   db: SqlRunner,
-  input: { ids: readonly string[]; error: string | null; now: Date | null },
+  input: {
+    ids: readonly string[];
+    error: string | null;
+    now: Date | null;
+    kinds?: readonly string[];
+  },
 ) {
   const ids = [...new Set(input.ids)].filter((id) => isUuid(id));
 
@@ -832,13 +928,18 @@ export async function recordNudgeResult(
     input.error === null
       ? sql`nudge_sent_at = (SELECT t FROM clock), last_nudge_error = NULL`
       : sql`last_nudge_error = ${truncate(input.error, MAX_NUDGE_ERROR_LENGTH)}`;
+  const kindClause = input.kinds ? sql` AND kind = ANY(${textArray(input.kinds)})` : sql``;
 
   const rows = await queryRows<{ stamped: number }>(
     db,
     sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t),
         stamped AS (
           UPDATE "outbox"."job" SET nudge_attempts = nudge_attempts + 1, ${stamp}
-          WHERE id = ANY(${uuidArray(ids)}) AND status IN ('pending', 'retrying')
+          WHERE id IN (
+            SELECT id FROM "outbox"."job"
+            WHERE id = ANY(${uuidArray(ids)}) AND status IN ('pending', 'retrying')${kindClause}
+            FOR UPDATE SKIP LOCKED
+          )
           RETURNING 1
         )
         SELECT count(*)::int AS stamped FROM stamped`,
@@ -1011,18 +1112,7 @@ export async function getJob(db: SqlRunner, input: { id: string; tenantKey?: Ten
     return null;
   }
 
-  const [row] = await queryRows<JobSummaryRow>(
-    db,
-    sql`SELECT ${jobSummaryColumns}
-        FROM "outbox"."job" j
-        WHERE j.id = ${input.id}${tenantClause(sql`j.tenant_key`, input.tenantKey)}`,
-  );
-
-  if (!row) {
-    return null;
-  }
-
-  const attempts = await queryRows<{
+  type AttemptRow = {
     attempt_no: number;
     trigger: AttemptTrigger;
     outcome: AttemptOutcome | null;
@@ -1031,18 +1121,29 @@ export async function getJob(db: SqlRunner, input: { id: string; tenantKey?: Ten
     duration_ms: number | null;
     started_at: number;
     finished_at: number | null;
-    read_at: unknown;
-  }>(
+  };
+  // Under READ COMMITTED, two SELECTs can straddle a settlement even in a transaction.
+  // Aggregate just the ledger so the job's metadata crosses the wire once.
+  const [row] = await queryRows<JobSummaryRow & { attempts: AttemptRow[] }>(
     db,
-    sql`SELECT attempt_no, trigger, outcome, code, message, duration_ms,
-               ${epochMs(sql`started_at`)} AS started_at, ${epochMs(sql`finished_at`)} AS finished_at, now() AS read_at
-        FROM "outbox"."attempt" WHERE job_id = ${input.id}
-        ORDER BY attempt_no`,
+    sql`SELECT ${jobSummaryColumns},
+          COALESCE((
+            SELECT json_agg(a ORDER BY a.attempt_no) FROM (
+              SELECT attempt_no, trigger, outcome, code, message, duration_ms,
+                     ${epochMs(sql`started_at`)} AS started_at,
+                     ${epochMs(sql`finished_at`)} AS finished_at
+              FROM "outbox"."attempt" WHERE job_id = j.id
+            ) a
+          ), '[]'::json) AS attempts
+        FROM "outbox"."job" j
+        WHERE j.id = ${input.id}${tenantClause(sql`j.tenant_key`, input.tenantKey)}`,
   );
+
+  if (!row) return null;
 
   return {
     ...toJobSummary(row),
-    attempts: attempts.map((a) => ({
+    attempts: row.attempts.map((a) => ({
       attemptNo: a.attempt_no,
       trigger: a.trigger,
       outcome: a.outcome,
@@ -1065,7 +1166,7 @@ export async function findJobsByCorrelationId(
     db,
     sql`SELECT ${jobSummaryColumns}
         FROM "outbox"."job" j
-        WHERE j.correlation_id = ${input.correlationId}${tenantClause(sql`j.tenant_key`, input.tenantKey)}
+        WHERE j.correlation_id = ${identity('correlationId', input.correlationId)}${tenantClause(sql`j.tenant_key`, input.tenantKey)}
         ORDER BY j.created_at DESC, j.id DESC
         LIMIT ${limit}`,
   );
@@ -1107,10 +1208,13 @@ export async function rescheduleNow(
  * mid-attempt then settles `lease_lost`. One bounded batch per call.
  */
 export async function deleteTenantJobs(db: SqlRunner, input: { tenantKey: string; batch: number }) {
+  // Lock before counting towards LIMIT. A concurrent cleanup can otherwise remove one
+  // of our selected rows, making a full batch look like the last, short batch.
   const rows = await queryRows<{ deleted: number }>(
     db,
     sql`WITH doomed AS (
-          SELECT id FROM "outbox"."job" WHERE tenant_key = ${input.tenantKey} LIMIT ${input.batch}
+          SELECT id FROM "outbox"."job" WHERE tenant_key = ${identity('tenantKey', input.tenantKey)}
+          ORDER BY id LIMIT ${input.batch} FOR UPDATE
         ),
         deleted AS (DELETE FROM "outbox"."job" WHERE id IN (SELECT id FROM doomed) RETURNING 1)
         SELECT count(*)::int AS deleted, now() AS read_at FROM deleted`,
@@ -1155,7 +1259,7 @@ interface StatusChange {
 }
 
 const cancellation = (reason: string): StatusChange => ({
-  set: sql`status = 'cancelled', terminal_reason = ${reason}, next_attempt_at = NULL,
+  set: sql`status = 'cancelled', terminal_reason = ${persistableText(reason)}, next_attempt_at = NULL,
         finished_at = (SELECT t FROM clock), updated_at = (SELECT t FROM clock)`,
   allowed: WAITING,
 });
@@ -1193,14 +1297,17 @@ function updateMatching(
 ) {
   return queryRows<MatchedRow>(
     db,
-    sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t),
+    sql`WITH clock AS (SELECT ${floorMs(dbNow(input.now))} AS t),
         target AS (
           SELECT id, kind, status FROM "outbox"."job"
           WHERE ${input.match}${tenantClause(sql`tenant_key`, input.tenantKey)}
+          -- Diagnose the locked row even after a concurrent change. Bulk callers lock in ID order.
+          ORDER BY id FOR UPDATE
         ),
         updated AS (
           UPDATE "outbox"."job" SET ${input.set}
-          WHERE id IN (SELECT id FROM target) AND ${input.allowed}
+          -- Eligibility and diagnosis must both use the locked version of the row.
+          WHERE id IN (SELECT id FROM target WHERE ${input.allowed})
           RETURNING id
         )
         SELECT target.id::text AS id, target.kind, target.status, (updated.id IS NOT NULL) AS done

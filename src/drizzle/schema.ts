@@ -24,8 +24,8 @@ import {
   type AttemptOutcome,
   type AttemptTrigger,
   type JobStatus,
-} from '../core/status';
-import { sqlLiteralList } from '../sql/sql-list';
+} from '../core/status.js';
+import { sqlLiteralList } from '../sql/sql-list.js';
 
 /** Source of truth for the tables; the `/sql` DDL is pinned to it by a parity test. */
 export const outboxSchema = pgSchema('outbox');
@@ -73,7 +73,7 @@ export const outboxJob = outboxSchema.table(
     // Reserved for per-key ordered delivery (not enforced yet): shipped in 0001_init because adding
     // an identity column to a populated table later rewrites it under ACCESS EXCLUSIVE.
     orderingKey: text('ordering_key'),
-    // Insert order, assigned by the database; ties within one transaction's now() are common.
+    // Database-assigned insert order breaks ties between jobs with the same timestamp.
     seq: bigint('seq', { mode: 'number' }).notNull().generatedAlwaysAsIdentity(),
   },
   (t) => [

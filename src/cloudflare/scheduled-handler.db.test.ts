@@ -9,6 +9,7 @@ import { defineJob, type JobContext } from '../core/define-job';
 import { cancel, ok, retry, type HandlerOutcome } from '../core/outcome';
 import { queryRows } from '../drizzle/catalog';
 import { createOutbox } from '../runtime/create-outbox';
+import { DeadlineExceededError } from '../runtime/deadline';
 import {
   runawayCrash,
   attemptRows,
@@ -23,7 +24,9 @@ import {
 import { testDrivers, type TestDriver } from '../test-support/drivers';
 import { createScheduledHandler, DEFAULT_SWEEP_BUDGET } from './scheduled-handler';
 
-const LIST_EXPIRED = /status = 'processing' AND leased_until </;
+// The lock-free check for a lost lease also tests expiry. Only inject a peer
+// settlement after listing the page, never again during that follow-up check.
+const LIST_EXPIRED = /AS rotated[\s\S]*status = 'processing' AND leased_until </;
 const CLAIM_DUE = /picked AS \(\s*SELECT j\.id FROM "outbox"\."job" j\s*WHERE/;
 const CLEANUP = /doomed AS/;
 
@@ -355,6 +358,21 @@ describe.each(testDrivers())('scheduled handler on $name', ({ create }) => {
       expect(t.summary()).toBeDefined();
     });
 
+    it('rejects unsafe deletion settings before a scheduled tick', () => {
+      const t = setup();
+      const make = (retention: Record<string, number>) =>
+        createScheduledHandler(() => t.outbox, { retention });
+      for (const field of ['succeededRetentionMs', 'terminalRetentionMs', 'batch', 'maxBatches']) {
+        for (const value of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+          expect(() => make({ [field]: value })).toThrow(`retention.${field}`);
+        }
+      }
+      expect(() => make({ batch: 0 })).toThrow('retention.batch');
+      expect(() => make({ batch: 10_001 })).toThrow('retention.batch');
+      expect(() => make({ maxBatches: 0 })).toThrow('retention.maxBatches');
+      expect(() => make({ batch: 10_000, maxBatches: 1, succeededRetentionMs: 0 })).not.toThrow();
+    });
+
     // port: cleanup-scheduler.service.db:71
     it('deletes finished jobs past retention inline, idempotently and in bounded batches', async () => {
       const t = setup();
@@ -376,6 +394,113 @@ describe.each(testDrivers())('scheduled handler on $name', ({ create }) => {
   });
 
   describe('recovery', () => {
+    it('rejects invalid sweep and reservation bounds before the tick', () => {
+      const t = setup();
+      const budget = { maxJobs: -1, deadlineMs: 120_000 };
+      expect(() => createScheduledHandler(() => t.outbox, { budget })).toThrow(/maxJobs/);
+      const invalid = {
+        name: 'slow',
+        kinds: [t.job.kind],
+        budget: { maxJobs: 1, deadlineMs: NaN },
+      };
+      expect(() => createScheduledHandler(() => t.outbox, { reserved: [invalid] })).toThrow(
+        /slow.deadlineMs/,
+      );
+    });
+
+    it('rejects a recovery budget or invocation that cannot cover checkout and settlement', () => {
+      const t = setup();
+      for (const recoveryBudgetMs of [5_000, 10_000]) {
+        expect(() => createScheduledHandler(() => t.outbox, { recoveryBudgetMs })).toThrow(
+          /recoveryBudgetMs/,
+        );
+      }
+      expect(() => createScheduledHandler(() => t.outbox, { invocationBudgetMs: 12_000 })).toThrow(
+        /invocationBudgetMs/,
+      );
+      expect(() => createScheduledHandler(() => t.outbox, { recoveryLimit: 0 })).toThrow(
+        /recoveryLimit/,
+      );
+    });
+
+    it.each(['success', 'error', 'timeout'])(
+      'preserves recovery progress on second page %s',
+      async (outcome) => {
+        const failPage = outcome !== 'success';
+        const faults = new SqlFaults();
+        let processed = 0;
+        const t = setup({
+          faults,
+          budget: { maxJobs: 0, deadlineMs: 180_000 },
+          hook: async () => {
+            if (failPage && ++processed === 52) {
+              faults.failNext(/ORDER BY leased_until/, () =>
+                outcome === 'timeout'
+                  ? new DeadlineExceededError('recovery listing')
+                  : new Error('second page failed'),
+              );
+            }
+          },
+        });
+        await driver.db.execute(sql`
+        WITH crashed AS (
+          INSERT INTO outbox.job(id,kind,dedupe_key,payload,status,lease_token,leased_until,started_attempts)
+          SELECT gen_random_uuid(), ${t.job.kind}, 'crash-' || n, '{"n":1}', 'processing', gen_random_uuid(),
+            ${t.clock.current().toISOString()}::timestamptz - interval '1 hour', 1
+          FROM generate_series(1,53) n RETURNING id, kind, lease_token, leased_until
+        )
+        INSERT INTO outbox.attempt(job_id,kind,lease_token,started_at,trigger,attempt_no)
+        SELECT id, kind, lease_token, leased_until, 'sweep', 1 FROM crashed`);
+        await createScheduledHandler(() => t.outbox, { recoveryLimit: 2 })({}, {}, {});
+        expect(t.summary()).toMatchObject({ recovered: 2, recoveryReachedLimit: true });
+        await t.run();
+        expect(t.summary()).toMatchObject({
+          recovered: failPage ? 50 : 51,
+          recoveryReachedLimit: false,
+          recoveryReachedDeadline: outcome === 'timeout',
+        });
+        expect(t.of('phase_failed').map((event) => event.phase)).toEqual(
+          failPage ? ['recover'] : [],
+        );
+        expect(t.of('settle_failed')).toEqual([]);
+      },
+    );
+
+    it('leaves metadata off both lease listings and supplies it to the individual hook', async () => {
+      const faults = new SqlFaults();
+      const seen: unknown[] = [];
+      const t = setup({
+        faults,
+        hook: async (_, e) => {
+          seen.push(e.job.metadata);
+        },
+      });
+      const id = await t.enqueue();
+      await t.crashOnce(id);
+      await driver.db.execute(
+        sql`UPDATE outbox.job SET metadata = '{"pairs":[[1,2]]}', updated_at = leased_until + interval '1 second' WHERE id = ${id}`,
+      );
+      await t.run();
+      const listings = faults.statements.filter((s) => s.includes('AS rotated'));
+      expect(listings).toHaveLength(2);
+      for (const statement of listings) expect(statement).not.toContain('metadata');
+      expect(seen[0]).toEqual({ pairs: [[1, 2]] });
+    });
+
+    it('reports that recovery ran out of time instead of silently skipping the next lease', async () => {
+      const t = setup({
+        hook: async (_, e) => {
+          if (e.transition.attemptOutcome === 'lease_expired') t.clock.advance(2_000);
+        },
+      });
+      await t.crashOnce(await t.enqueue());
+      await t.crashOnce(await t.enqueue());
+      await createScheduledHandler(() => t.outbox, { recoveryBudgetMs: 11_000 })({}, {}, {});
+      expect(t.summary()).toMatchObject({ recovered: 1, recoveryReachedDeadline: true });
+      await t.run();
+      expect(t.summary()).toMatchObject({ recovered: 1, recoveryReachedDeadline: false });
+    });
+
     // port: stuck-job-recovery:54
     it('re-arms a crashed job as retrying, closes its attempt and runs the hook in the same transaction, before the job write', async () => {
       const hooked: { to: string; seen: string }[] = [];
@@ -496,8 +621,11 @@ describe.each(testDrivers())('scheduled handler on $name', ({ create }) => {
         dedupeKey: 'race',
       })) as { id: string };
       targetId = created.id;
+      // A first-time expiry has its claim timestamp before the end of the lease.
+      // Otherwise the rotation pass would re-list after the simulated settlement.
       await driver.db.execute(
         sql`UPDATE "outbox"."job" SET status = 'processing', started_attempts = 1, lease_token = gen_random_uuid(),
+              updated_at = ${clock.current().toISOString()}::timestamptz - interval '1 minute',
               leased_until = ${clock.current().toISOString()}::timestamptz - interval '1 second' WHERE id = ${targetId}`,
       );
 

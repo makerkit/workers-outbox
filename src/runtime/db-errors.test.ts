@@ -29,6 +29,7 @@ describe('database error classification', () => {
     ['an SQLSTATE connection exception', Object.assign(new Error('x'), { code: '08006' })],
     ['an admin shutdown', Object.assign(new Error('x'), { code: '57P01' })],
     ['node-pg termination', new Error('Connection terminated unexpectedly')],
+    ['node-pg pool checkout timeout', new Error('timeout exceeded when trying to connect')],
     ['node-pg client read timeout', new Error('Query read timeout')],
     [
       'node-pg refusing a dead client',
@@ -75,5 +76,27 @@ describe('database error classification', () => {
     );
 
     expect(isConnectionError(new Error('Failed query', { cause: aggregate }))).toBe(true);
+  });
+
+  it('limits reads of aggregate entries even when they are primitives or duplicates', () => {
+    const errors = Array<unknown>(200_000).fill(null);
+    let readOutsideBudget = false;
+    Object.defineProperty(errors, 15, {
+      get() {
+        readOutsideBudget = true;
+        return pgError('08006');
+      },
+    });
+    expect(isConnectionError({ errors })).toBe(false);
+    expect(readOutsideBudget).toBe(false);
+  });
+
+  it('continues past a throwing getter to a readable connection error', () => {
+    const unreadable = Object.defineProperty({}, 'code', {
+      get() {
+        throw new Error('getter');
+      },
+    });
+    expect(isConnectionError(new AggregateError([unreadable, pgError('08006')]))).toBe(true);
   });
 });

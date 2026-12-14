@@ -7,6 +7,7 @@ import type { Clock, OutboxDb } from './types';
 import { defaultClassify } from '../core/define-job';
 import { errorMessage } from '../core/error-message';
 import { retry, type HandlerOutcome, type SettleOutcome } from '../core/outcome';
+import { isTransientDbError } from './db-errors';
 
 export interface ExecutionResult {
   outcome: SettleOutcome;
@@ -15,6 +16,16 @@ export interface ExecutionResult {
   runaway: boolean;
 }
 
+/** A continuation can borrow only the top-level handle of a live handler. */
+export interface HandlerSession {
+  db: OutboxDb;
+  deadlineAt: number;
+  discard(): void;
+}
+
+const sessions = new WeakMap<object, HandlerSession>();
+export const handlerSession = (db: object) => sessions.get(db);
+
 // A timeout is final: a late result is discarded so it can't race the retry.
 export async function executeHandler(input: {
   job: AnyJob;
@@ -22,18 +33,30 @@ export async function executeHandler(input: {
   db: OutboxDb;
   /** Retire the previous session and lend the attempt a fresh one. */
   replaceDb?: () => Promise<OutboxDb>;
+  discardDb?: () => void;
   deps: unknown;
   clock: Clock;
 }): Promise<ExecutionResult> {
   const { job, claimed } = input;
   const controller = new AbortController();
-  // Closed once the handler is done: a stray query must not land inside the settle transaction.
-  const handlerDb = closable(input.db);
   // The same instant the timer below measures from, on the injected clock.
   const deadline = input.clock.nowMs() + job.timeoutMs;
   // Timers cannot interrupt synchronous validation or handler work. Check elapsed time at
   // the boundaries too; an injected/frozen clock must not disable the real attempt timeout.
   const realDeadline = performance.now() + job.timeoutMs;
+  let expired = false;
+  const hasExpired = () => expired || performance.now() >= realDeadline;
+  const handlerDb = closable(input.db, hasExpired);
+  sessions.set(handlerDb.db, {
+    db: handlerDb.db,
+    deadlineAt: deadline,
+    discard() {
+      // A late bookkeeping timeout must never discard a subsequent attempt's session.
+      if (!sessions.has(handlerDb.db)) return;
+      handlerDb.close();
+      input.discardDb?.();
+    },
+  });
   const ctx: JobContext = {
     jobId: claimed.id,
     kind: claimed.kind,
@@ -51,8 +74,6 @@ export async function executeHandler(input: {
 
   // Validation runs inside the timed attempt: an async validator is part of the lease's work.
   // Set by the timer itself, so a validation that resolves after the timeout can't slip through.
-  let expired = false;
-  const hasExpired = () => expired || performance.now() >= realDeadline;
   // Deployed Workers freeze both JavaScript clocks between I/O events. A timer
   // microtask alone cannot measure CPU spent validating or running the handler.
   const workersClock = 'WebSocketPair' in globalThis;
@@ -98,10 +119,20 @@ export async function executeHandler(input: {
       } catch (error) {
         // The handler may have caught the error that discarded its connection. Keep
         // its result while measuring elapsed time on a fresh session, under the same timer.
-        if (!hasExpired()) {
-          if (!input.replaceDb) throw error;
-          const fresh = await input.replaceDb();
-          if (!hasExpired()) await refreshClock(fresh);
+        if (hasExpired()) return result;
+        if (!input.replaceDb) throw error;
+        // This clock check still belongs to the timed attempt. Give a transiently
+        // unavailable replacement one retry without starting the handler again.
+        for (let attempt = 0; !hasExpired(); attempt++) {
+          try {
+            const fresh = await input.replaceDb();
+            if (!hasExpired()) await refreshClock(fresh);
+            break;
+          } catch (replacementError) {
+            if (hasExpired()) break;
+            if (attempt > 0 || !isTransientDbError(replacementError)) throw replacementError;
+            await input.clock.sleep(Math.min(250, ctx.remainingMs()));
+          }
         }
       }
     }
@@ -183,7 +214,7 @@ async function validatePayload(
  * `ctx.db.execute` or a `tx` handed to `transaction()` stops working too. Query builders
  * created before close and awaited after it are not covered: don't let work outlive the handler.
  */
-function closable(db: OutboxDb) {
+function closable(db: OutboxDb, hasExpired: () => boolean) {
   let closed = false;
   const revoked = () => new Error('ctx.db used after the handler returned');
 
@@ -193,7 +224,7 @@ function closable(db: OutboxDb) {
         const value = Reflect.get(inner, prop, inner) as unknown;
 
         if (typeof value !== 'function') {
-          if (closed) {
+          if (closed || hasExpired()) {
             throw revoked();
           }
 
@@ -202,26 +233,35 @@ function closable(db: OutboxDb) {
 
         if (prop === 'transaction') {
           return (fn: (tx: OutboxDb) => Promise<unknown>, ...rest: unknown[]) =>
-            closed
+            closed || hasExpired()
               ? Promise.reject(revoked())
               : (value as (...args: unknown[]) => unknown).call(
                   inner,
-                  (tx: OutboxDb) => fn(wrap(tx)),
+                  async (tx: OutboxDb) => {
+                    if (closed || hasExpired()) throw revoked();
+                    const result = await fn(wrap(tx));
+                    // Give Drizzle a chance to roll back work that was still in
+                    // flight when the attempt expired, before it sends COMMIT.
+                    if (closed || hasExpired()) throw revoked();
+                    return result;
+                  },
                   ...rest,
                 );
         }
 
         return (...args: unknown[]) =>
-          closed
+          closed || hasExpired()
             ? Promise.reject(revoked())
             : (value as (...a: unknown[]) => unknown).apply(inner, args);
       },
     });
 
+  const handle = wrap(db);
   return {
-    db: wrap(db),
+    db: handle,
     close: () => {
       closed = true;
+      sessions.delete(handle);
     },
   };
 }

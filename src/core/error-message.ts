@@ -1,4 +1,8 @@
-/** An error's message, or a non-error's string form. */
-export function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
+/** A rejection can be any value, including one with no string conversion. */
+export function errorMessage(error: unknown): string {
+  try {
+    return String(error instanceof Error ? error.message : error);
+  } catch {
+    return '[unprintable]';
+  }
 }

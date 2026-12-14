@@ -24,6 +24,71 @@ describe.each(testDrivers())('pre-production liveness: $name', ({ create }) => {
   beforeEach(() => driver.reset());
   afterAll(() => driver.close());
 
+  it.each(['default', 'exact'])(
+    'fits the longest cron-only lease after checkout (%s budget)',
+    async (mode) => {
+      const clock = testClock();
+      const job = defineJob({
+        kind: 'cron.long',
+        payload: z.number(),
+        timeoutMs: 600_000,
+        handle: async () => ok(),
+      });
+      const connector = laneConnector(driver);
+      const outbox = createOutbox({
+        jobs: [job],
+        clock,
+        connect: async () => {
+          clock.advance(100);
+          return connector.connect();
+        },
+      });
+      const row = await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey: 'maximum' });
+      if (row.status !== 'created') throw new Error('expected a fresh job');
+      const options =
+        mode === 'exact'
+          ? {
+              invocationBudgetMs: job.leaseMs,
+              budget: { maxJobs: 1, deadlineMs: job.leaseMs },
+            }
+          : {};
+      await createScheduledHandler(() => outbox, options)({}, {}, {});
+      expect(await getJob(driver.db, { id: row.id })).toMatchObject({
+        status: 'succeeded',
+        startedAttempts: 1,
+      });
+    },
+  );
+
+  it('flags impossible cron-only budgets and accepts a matching reservation', async () => {
+    const clock = testClock();
+    const job = defineJob({
+      kind: 'cron.slow',
+      payload: z.number(),
+      timeoutMs: 200_000,
+      handle: async () => ok(),
+    });
+    const outbox = createOutbox({ jobs: [job], clock, connect: laneConnector(driver).connect });
+    const row = await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey: 'reserved' });
+    if (row.status !== 'created') throw new Error('expected a fresh job');
+    const budget = { maxJobs: 1, deadlineMs: 180_000 };
+    const reserved = [
+      { name: 'slow', kinds: [job.kind], budget: { maxJobs: 1, deadlineMs: 240_000 } },
+    ];
+    await expect(createScheduledHandler(() => outbox, { budget })({}, {}, {})).rejects.toThrow(
+      /cron.slow.*235000/,
+    );
+    await expect(
+      createScheduledHandler(() => outbox, { budget, reserved, invocationBudgetMs: 180_000 })(
+        {},
+        {},
+        {},
+      ),
+    ).rejects.toThrow(/cron.slow/);
+    await createScheduledHandler(() => outbox, { budget, reserved })({}, {}, {});
+    expect(await getJob(driver.db, { id: row.id })).toMatchObject({ status: 'succeeded' });
+  });
+
   it('runs a reserved cron-only job before a slow queue handoff can spend its claim window', async () => {
     const clock = testClock();
     const order: string[] = [];

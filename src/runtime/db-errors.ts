@@ -1,4 +1,4 @@
-// Matched on codes, except node-pg's code-less termination and client read timeout errors.
+// Matched on codes, except node-pg's code-less termination and timeout errors.
 // Class 53 (insufficient resources) is retryable as a whole.
 const TRANSIENT_SQLSTATES = new Set(['40001', '40003', '40P01', '55P03', '57014']);
 
@@ -26,6 +26,7 @@ const SOCKET_CODES = new Set([
 ]);
 
 const NODE_PG_TERMINATED = /^Connection terminated/;
+const NODE_PG_CHECKOUT_TIMEOUT = /^timeout exceeded when trying to connect$/;
 
 // pg's client timer does not cancel the server query. A queued ROLLBACK can also time out
 // before it is sent, leaving an open transaction: this session must never be reused.
@@ -38,37 +39,46 @@ const NODE_PG_NOT_QUERYABLE =
 
 const MAX_NODES = 16;
 
-type ErrorNode = { code?: unknown; message?: unknown };
+type ErrorNode = { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
 
 /** Searches the `cause` chain and `AggregateError.errors`: Drizzle's wrapper has no `code`. */
 function findInChain<T>(error: unknown, pick: (node: ErrorNode) => T | null) {
-  const seen = new Set<unknown>();
-  const queue: unknown[] = [error];
+  const queue: ErrorNode[] = [];
+  const enqueue = (value: unknown) => {
+    if (value && typeof value === 'object' && !queue.includes(value)) queue.push(value);
+  };
+  enqueue(error);
 
-  while (queue.length > 0 && seen.size < MAX_NODES) {
-    const node = queue.shift();
+  for (let index = 0; index < queue.length; index++) {
+    const node = queue[index]!;
+    try {
+      const picked = pick(node);
+      if (picked !== null) return picked;
 
-    if (!node || typeof node !== 'object' || seen.has(node)) {
-      continue;
-    }
+      if (queue.length === MAX_NODES) continue;
+      enqueue(node.cause);
 
-    seen.add(node);
-    const picked = pick(node as ErrorNode);
-
-    if (picked !== null) {
-      return picked;
-    }
-
-    queue.push((node as { cause?: unknown }).cause);
-
-    const nested = (node as { errors?: unknown }).errors;
-
-    if (Array.isArray(nested)) {
-      queue.push(...nested);
+      const nested = node.errors;
+      if (Array.isArray(nested)) {
+        // Bound the read too. Spreading a large aggregate can overflow the call stack.
+        const limit = Math.min(nested.length, MAX_NODES - queue.length);
+        for (let i = 0; i < limit; i++) enqueue(nested[i]);
+      }
+    } catch {
+      // Ignore an unreadable error property and inspect any remaining siblings.
     }
   }
 
   return null;
+}
+
+/** A client query timeout can leave a transaction open even on a still-live socket. */
+export function isClientReadTimeout(error: unknown) {
+  return (
+    findInChain(error, (node) =>
+      typeof node.message === 'string' && NODE_PG_READ_TIMEOUT.test(node.message) ? true : null,
+    ) === true
+  );
 }
 
 export function sqlstateOf(error: unknown) {
@@ -87,6 +97,7 @@ export function isConnectionError(error: unknown) {
     const message = typeof node.message === 'string' ? node.message : '';
     const terminated =
       NODE_PG_TERMINATED.test(message) ||
+      NODE_PG_CHECKOUT_TIMEOUT.test(message) ||
       NODE_PG_NOT_QUERYABLE.test(message) ||
       NODE_PG_READ_TIMEOUT.test(message);
 

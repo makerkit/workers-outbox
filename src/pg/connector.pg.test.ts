@@ -99,7 +99,10 @@ describe.skipIf(pgUrls().length === 0).each(drivers)('pg connectors on $name', (
         { connectionTimeoutMs: 300 },
       );
       const started = Date.now();
-      await expect(connect()).rejects.toThrow(/timeout/i);
+      await expect(connect()).rejects.toMatchObject({
+        code: 'ETIMEDOUT',
+        cause: { message: 'timeout expired' },
+      });
       expect(Date.now() - started).toBeLessThan(3_000);
     } finally {
       for (const socket of sockets) socket.destroy();

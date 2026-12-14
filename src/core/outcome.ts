@@ -46,6 +46,17 @@ export const cancel = (input: { reason: string }): HandlerOutcome => ({
 
 export const TIMEOUT_CODE = 'timeout';
 export const LEASE_EXPIRED_CODE = 'lease_expired';
+
+// PostgreSQL text cannot contain NUL. Keep the handler's decision even for provider-supplied text.
+export function persistableText(value: string) {
+  return value.replaceAll('\0', '\uFFFD');
+}
+
+export function handlerCode(code: string) {
+  // A handled retry must never join the streak used by lease recovery.
+  return code === LEASE_EXPIRED_CODE ? 'handler_lease_expired' : persistableText(code);
+}
+
 export const HOOK_FAILED_CODE = 'hook_failed';
 /** The claim's reply arrived too late to run the handler safely; it never started. */
 export const CLAIM_LATE_CODE = 'claim_late';

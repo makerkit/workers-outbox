@@ -147,7 +147,7 @@ const user = await outboxFor(env).transaction(db, async (tx, enqueue) => {
 });
 ```
 
-`outbox.transaction` nudges the queue once the transaction commits, so the job starts within seconds. A repeated `dedupeKey` returns the existing job instead of creating a second one.
+`outbox.transaction` nudges the queue once the transaction commits. Reusing a `dedupeKey` for the same tenant and kind returns the existing job while its row is retained. By default, cleanup deletes successful jobs after 7 days and dead or cancelled jobs after 90 days. Cleanup and tenant erasure free the key. Keep a separate business receipt if duplicate effects must be prevented for longer.
 
 **4. Wire the Worker.** The queue consumer runs nudged jobs; the cron trigger recovers crashed ones and catches anything a lost nudge missed:
 
@@ -286,7 +286,11 @@ export const outboxFor = (env: Env) =>
 
 With several jobs, `deps` must satisfy all of them at once.
 
+If a job declares alternative dependency types, supply one complete alternative. The same `deps` value must satisfy every registered job. Conflicting requirements fail the type check.
+
 ## Enqueueing in depth
+
+Await every scoped `enqueue` inside the transaction callback. You can await several together with `Promise.all`. If one fails, the transaction waits for SQL already in progress before rolling back. A sibling still validating cannot issue SQL after the callback ends. Returning successfully with enqueues still pending also rolls back. This protection covers the scoped helper in `outbox.transaction` and `run` schedules. When calling `outbox.enqueue(tx, …)` directly, you own the transaction and must keep it open until all operations settle.
 
 `enqueue` takes optional fields beside the payload, and returns a result rather than throwing:
 
@@ -356,13 +360,19 @@ In a `run` schedule, a strict refusal fails the whole occurrence (rolled back, `
 
 `enqueue` returns one of:
 
-- `{ status: 'created' | 'exists', id, kind }`. A repeated `dedupeKey` returns the existing job.
+- `{ status: 'created' | 'exists', id, kind }`. A repeated `dedupeKey` returns the existing job while its row is retained.
 - `{ status: 'dedupe_conflict', reason: 'kind', existingKind }`. The key exists for a different job kind.
 - `{ status: 'invalid_payload', issues }`. The payload failed its schema, or is over `maxPayloadBytes` (default 256 KiB) as JSON: store large data elsewhere (e.g. R2) and enqueue its key.
 
-With a node-postgres pool, `outbox.transaction` owns the checkout from `BEGIN` through release, including with Drizzle’s `withReplicas()` router. A client read timeout or fatal session error discards the checkout, even if the callback catches the error. Transaction decorators retain their isolation settings and callbacks. A custom adapter that exposes only `transaction(fn)` is responsible for releasing its checkout if startup fails before the callback.
+Use well-formed Unicode without NUL characters for `tenantKey`, `dedupeKey` and `correlationId`. Invalid identifiers throw even in lenient mode. Otherwise two distinct strings could be stored as the same key.
 
-Pass `outbox.transaction` the top-level `db`, not a transaction: inside a `tx`, drizzle opens a savepoint, and the nudge would go out before the outer commit.
+With a node-postgres pool, `outbox.transaction` owns the checkout from `BEGIN` through release, including with Drizzle’s `withReplicas()` router. It discards the checkout after a client read timeout, fatal session error or uncertain rollback. A custom adapter that exposes only `transaction(fn)` owns its checkout and cleanup.
+
+Use a pool for concurrent producers. A checked-out client needs exclusive use until the transaction finishes. Overlapping outbox transactions on the same identifiable node-postgres client are rejected. The library cannot coordinate other code using that client directly.
+
+Pass `outbox.transaction` the top-level `db`. Starting it inside another transaction sends nudges before the outer commit. Within its callback, finish pending enqueues before opening a `tx.transaction` savepoint and await the savepoint before continuing. A rollback prevents late inserts from that scope and drops its notifications. If savepoint cleanup fails, the outer transaction must roll back too. A retrying transaction decorator announces only the committed invocation.
+
+After commit, all delay groups, queues and optional recording share one notification budget of 10 seconds, shortened by a smaller `operationTimeoutMs`. The same limit applies to a manual `outbox.nudge` call. Unsent jobs stay durable and cron picks them up.
 
 **Already inside a transaction you don't own?** Call `outbox.enqueue(tx, …)` directly and nudge after commit yourself. If the nudge is forgotten or lost, the job still runs, minutes later, on the cron sweep:
 
@@ -413,6 +423,8 @@ export const welcomeEmail = defineJob({
   },
 });
 ```
+
+If a commit callback throws, `classify` can supply one compensating commit. If that fails too, return a plain outcome. Another proposed commit falls back to the ordinary `unexpected` retry policy. Transient database failures and reconnection attempts share one settlement deadline and retry count.
 
 For reactions to _any_ transition, such as flagging a user when their job dead-letters, use the outbox-wide `onTransition` hook. It also runs inside the settle transaction:
 
@@ -474,7 +486,7 @@ export const purgeExpired = defineJob({
   async handle({ day, step }, ctx): Promise<HandlerOutcome> {
     let deleted = BATCH;
 
-    // ctx.db is fenced: once the attempt has timed out, a straggling batch can't commit.
+    // Each batch must be safe to repeat. SQL already sent can finish after timeout.
     while (deleted === BATCH && ctx.remainingMs() > MARGIN_MS) {
       deleted = await deleteExpiredBatch(ctx.db, BATCH);
     }
@@ -507,7 +519,9 @@ export const outboxFor = (env: Env) => {
 };
 ```
 
-A job enqueued in `commit` isn't nudged, so it runs on the next cron sweep. To start it at once, enqueue it with `ctx.deps.getOutbox().transaction(ctx.db, …)` before returning `ok()` instead: the step's dedupe key makes a retried step find the same continuation.
+After timeout, `ctx.db` rejects new calls. An explicit `ctx.db.transaction` also checks the deadline before its callback returns to Drizzle, allowing a rollback. An autocommit statement or COMMIT already sent can still take effect. Use `ok({ commit })` for writes that must commit together with success.
+
+A job enqueued in `commit` runs on the next cron sweep. To notify the queue immediately, use `ctx.deps.getOutbox().transaction(ctx.db, …)` before returning `ok()`. This commits independently of the parent, so reuse the same dedupe key on retries. Optional nudge recording reuses the handler's session after commit.
 
 `ctx.db` is the lane's own session: the outbox's `connect`, role and Hyperdrive config, not your app's database. It is typed as the minimal `OutboxDb`; the object is your connector's `db` (a drizzle database with the `./pg` connectors). Once the attempt returns or times out, every call on it, on a `tx` from its `transaction()` or on a captured method rejects; a query builder created before then and awaited after it is not covered. Never await an external call inside `ctx.db.transaction()`.
 
@@ -559,11 +573,15 @@ export const welcomeEmail = defineJob({
 });
 ```
 
-Budgets count attempts since the last [replay](#operate), and crashes are charged only to `maxCrashes`, never to `maxAttempts`. The defaults cap `timeout` at 5 and `invalid_payload` at 3 in a row; your `perCode` merges over them.
+Budgets count attempts since the last [replay](#operate). Only recovery of an expired lease counts toward `maxCrashes`. A handler returning the reserved code `lease_expired` gets the code `handler_lease_expired` and the normal retry rules. The defaults cap `timeout` at 5 and `invalid_payload` at 3 in a row. Your `perCode` merges over them. The library replaces embedded NUL characters in error codes and cancellation reasons with `U+FFFD` so PostgreSQL can store the outcome.
+
+Set `sticky: true` alongside a code's `maxAttempts` to keep that allowance for subsequent errors until replay. The widest sticky allowance wins regardless of error order. Transition events report the effective `maxAttempts`. Consecutive-code caps still apply.
 
 ## Scheduled and recurring jobs
 
-**Run once, later.** `enqueue(job, { delayMs })` schedules a job for any time in the future: a reminder two weeks before a trial ends, a follow-up a day after signup. `outbox.transaction` sends its nudge with the same delay, so a job due within 24 hours starts within seconds of its due time. A longer delay is past what Queues can hold, so that job runs on the first cron sweep after it's due: up to 5 minutes late with the default `*/5` trigger. So does a job you enqueue with `outbox.enqueue` and nudge yourself, since `outbox.nudge` sends immediately and an early nudge is dropped.
+**Run once, later.** PostgreSQL measures `delayMs` from the start of the job's `INSERT` statement. Work before enqueue leaves the full delay intact. Work between that statement and commit counts toward the delay. A job becomes claimable once it's both committed and due.
+
+`outbox.transaction` sends a delayed nudge after commit for delays of up to 24 hours. Longer delays rely on the first cron sweep with capacity after the job is due. A manual `outbox.nudge` sends immediately, so an early nudge also leaves delivery to cron.
 
 **Run on a schedule.** List your recurring jobs in `createScheduledHandler({ schedules })` and add their cron expressions to the Worker. When a tick's cron matches a schedule, the handler enqueues that occurrence's job, then runs the usual sweep:
 
@@ -619,7 +637,7 @@ export default {
 { "triggers": { "crons": ["*/5 * * * *", "0 9 * * MON"] } }
 ```
 
-Each occurrence's job is keyed by the tick's scheduled time (`schedule:<name>:<scheduledAt>`, where `name` defaults to the job's kind), so a tick delivered twice enqueues nothing new; pass `dedupeKey` to choose your own. The job is nudged when it's enqueued, so it starts within seconds of the trigger, and from then on it's an ordinary job, with retries, a dead-letter path and operator actions.
+Each occurrence's job is keyed by the tick's scheduled time (`schedule:<name>:<scheduledAt>`, where `name` defaults to the job's kind). A repeated tick finds the same job. Pass `dedupeKey` to choose your own key. Each callback receives its own copy of `scheduledAt`. The handler attempts all matching transactions before sending any notifications, so a stalled queue cannot prevent the next occurrence from committing. Cron can pick up committed jobs if the notification window expires.
 
 **Fan out** with `run` instead of `job` and `payload`: it gets a transaction and a typed `enqueue`, and everything it enqueues commits together. Derive each dedupe key from `scheduledAt` so a repeated tick finds the jobs it already made:
 
@@ -663,6 +681,7 @@ export const nightlyInsights = defineSchedule({
 
 What to expect:
 
+- **Deferred notifications share a deadline.** After the schedule transactions finish, all their queue sends and optional recording share up to 10 seconds, shortened by `operationTimeoutMs` or the remaining schedule window. The sweep can pick up jobs whose sends were skipped.
 - **Minute-level precision**, not second-level: a trigger can fire a little late, and a retry runs after its backoff. Fine for newsletters, digests and nightly syncs; the wrong tool for anything that must happen at an exact second.
 - **Transient database errors are retried** within the tick. Anything else, like a throw from `run` or a rejected single-job enqueue, rolls the occurrence back and emits `schedule_failed` (severity `error`); other schedules on the same tick and the sweep still run.
 - **A missed tick is skipped, not caught up.** If Cloudflare doesn't fire a trigger, or every retry fails, that occurrence doesn't run. Alert on `schedule_failed`, and re-run by hand with `enqueue` if it matters.
@@ -749,13 +768,13 @@ export default {
 }
 ```
 
-Two names are easy to confuse: `defineJob({ lane })` is a named routing lane, while `createOutbox({ lanes })` is how many Postgres connections one invocation may hold (default 1). The cron sweep still covers every lane, so a lost nudge is caught either way. A job whose lease is longer than the sweep's 180 s budget, like the export above, isn't run by cron: the sweep hands it to its lane's queue instead.
+`defineJob({ lane })` names a routing lane. `createOutbox({ lanes })` sets how many Postgres connections one invocation may hold (default 1). Cron covers every lane. For a job like the export above, a sweep with too little time to run it sends a nudge to its lane's queue. The default sweep grows to fit jobs whose lanes have no queue.
 
 Every consumer invocation holds connections, so peak outbox connections are about `lanes × (sum of max_concurrency) + lanes` for cron. Here that's 1 × (2 + 1) + 1 = 4. Keep it under your Hyperdrive origin limit and Postgres `max_connections`, after your app's own traffic.
 
 ## Testing
 
-`./testing` runs the real outbox against an in-memory database:
+`./testing` runs the real outbox against an in-memory database. This example uses the [typed dependencies](#typed-dependencies) version of `welcomeEmail`, which calls `ctx.deps.mailer`.
 
 ```ts
 import { createOutbox } from '@makerkit/workers-outbox';
@@ -783,7 +802,7 @@ it('sends the welcome email', async () => {
 });
 ```
 
-Without a clock, `runUntilIdle` runs only what is due now. To test retries and delays, give the outbox a test clock; `runUntilIdle` then skips ahead to each next due job:
+Without a clock, `runUntilIdle` runs only what is due now. With a test clock it skips to the next eligible job or expired lease for a registered kind, including any wait for a deployment version gate.
 
 ```ts
 import { createOutbox } from '@makerkit/workers-outbox';
@@ -913,9 +932,29 @@ if (drift.length > 0) {
 }
 ```
 
-Not using drizzle-kit? Apply `OUTBOX_MIGRATIONS` from `./sql`, one statement at a time, in order.
+**Schema upgrades.** Generate migrations from the Drizzle schema or apply pending entries from `OUTBOX_MIGRATIONS` in `./sql`, one statement at a time, in order. Installations with `0001_init` already applied need no migration for this release.
 
-**Time limits.** Each invocation has one deadline shared by everything it awaits: claims, handlers, settlements, recovery, cleanup, queue sends and connection acquisition. The queue and scheduled handlers take `invocationBudgetMs` (default 840 s, under Cloudflare's 15-minute limit); the scheduled handler's `recoveryBudgetMs` (default 120 s) caps recovery's share, so a crash backlog can't starve fresh work, and is held back from `schedules`, so slow schedules can't starve recovery. When every lane has a queue, the tick reserves its final 30 s for handoff (at most a quarter of a small invocation). Jobs that no longer fit receive targeted nudges even when the sweep claimed nothing. When a lane relies on cron alone, the sweep can use the remaining invocation. In a mixed registry, cron runs explicit reserved slices first, then nudges due queue-backed jobs before the general sweep. Scheduled cleanup applies retention only to the worker's registered kinds. During a version-gated rollout, recovery observes the same gate as claims. A job whose claim arrives too late to run safely never starts: its attempt closes as `claim_late`, charging neither an attempt nor a crash, and it retries in 5 s.
+**Optional performance migration.** `@makerkit/workers-outbox/sql` exports `OUTBOX_PERFORMANCE_MIGRATION` (`0002_performance_indexes`). The default `OUTBOX_MIGRATIONS` list and Drizzle schema omit it. Keep the defaults for ordinary queue delivery by ID. Check representative query plans and write costs before enabling an index. Each statement can run independently after `0001_init`. Apply all three only if all three workloads benefit.
+
+| Index              | When it helps                                                                                                                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `job_created_idx`  | Frequent `listJobs` calls across all statuses                                                                                    |
+| `job_recovery_idx` | A stalled transition hook repeatedly moves a lease behind a large expired backlog. Ordinary pages use the existing expiry index. |
+| `job_kind_due_idx` | A single-kind lane shares a table with many older due jobs for other kinds. Multi-kind claims keep global due-time order.        |
+
+For `job_created_idx`, also check status-filtered lists after a burst of pending work. PostgreSQL can choose the new index and filter many recent rows before finding the requested status. The statements use `IF NOT EXISTS`. PostgreSQL skips matching names without checking their definitions or validity. Check existing indexes separately because `verifyOutboxSchema` only checks required indexes.
+
+The supplied statements block writes during each index build. On a busy table, use `CREATE INDEX CONCURRENTLY IF NOT EXISTS` in a custom migration and run each statement outside a transaction.
+
+**Time limits.** All phases, including connection checkout and queue sends, share `invocationBudgetMs` (default 840 s). A job whose claim arrives too late to run safely closes as `claim_late` and retries in 5 s without spending an attempt or a crash.
+
+- **Sweep.** The default is 50 jobs in 180 s. For lanes without queues the default deadline grows to fit the longest such lease plus 5 s. A lease lasts `timeoutMs + 35_000`. An explicit sweep or matching `reserved` slice and the invocation must each fit the lease. The handler checks this when it sees the registry at the start of a tick. Leave extra time for earlier phases, checkout and SQL. Set `budget.maxJobs` to zero to disable the general sweep.
+- **Recovery.** The default `recoveryBudgetMs` is 120 s. The handler holds back time from schedules for recovery. Both the configured recovery budget and the invocation time left after setting aside handoff must allow at least 11 s for checkout, listing and settlement. Recovery observes the same version gate as claims. With `onTransition`, recovery updates `updated_at` before each hook so a stalled job moves behind its peers on the next tick. The lease token and expiry stay unchanged until settlement.
+- **Capacity.** Recovery reads 50 leases per page and loads metadata for one hook at a time. It attempts up to 5,000 leases per tick within its time budget. Set `recoveryLimit: 50` to keep the previous cap. Monitor `recoveryReachedLimit` and `recoveryReachedDeadline` on `sweep_finished`. If a later page fails, the summary includes completed recoveries and `phase_failed` reports the error. Recovered jobs still need a consumer or a sweep to run again.
+- **Schedules.** Allow at least 1 s for schedules after the recovery and handoff reserves. With schedules configured, a 15 s invocation is rejected at construction. A 16 s invocation leaves only 1 s for all occurrences, so budget for the actual number of callbacks and their work.
+- **Handoff.** With queues on every lane, cron reserves its final 30 s for targeted nudges, up to a quarter of a small invocation. Routes share a database checkout and divide the remaining send time. In a mixed registry, cron drains reserved slices, nudges due queue-backed jobs, then runs the general sweep with the time left.
+- **Retention.** Cleanup covers registered kinds and skips locked rows until a later pass. Retention periods are nonnegative integer milliseconds. Use a batch of 1–10,000 jobs and a positive integer for `maxBatches`.
+- **Version gate.** Older deployments skip newer jobs for `version.gateMs` (default 6 h). On a version miss the next nudge waits 5 s, doubling on subsequent misses up to 15 minutes. The final delay is capped at the earliest gate expiry in the batch, rounded up to whole seconds. Queue latency still applies.
 
 ## Performance
 
@@ -947,7 +986,7 @@ To size it for your workload, run the load test against a staging Postgres serve
 OUTBOX_LOAD=1 OUTBOX_LOAD_HANDLER_MS=200 OUTBOX_PG_URLS=postgres://… pnpm vitest run src/load --testTimeout=600000
 ```
 
-In production, `aggregateAttemptOutcomes` from `./inspect` reports real attempt durations.
+In production, `aggregateAttemptOutcomes` from `./inspect` reports grouped attempt counts. For individual durations, read `durationMs` on each attempt returned by `getJob`. The job and its ordered attempts share one database snapshot.
 
 ## Operate
 
@@ -964,6 +1003,8 @@ await outbox.cancelMany(jobIds, 'reason'); // also: replayMany
 await outbox.replay(jobId, { tenantKey: user.orgId }); // only if it belongs to this tenant
 await outbox.eraseTenant(user.orgId); // deletes every job of one tenant
 ```
+
+`retryNow`, `replay` and `replayMany` release their database connection before notifying the queue. A slow or failed notification preserves the committed result. Cron can pick up the job if the notification fails.
 
 `cancelMany` and `replayMany` accept at most 100 array entries per call, counting duplicates and
 malformed IDs. Each entry must be a string of at most 36 characters. Chunk larger administrative batches. Oversized calls reject before opening a
@@ -1004,7 +1045,7 @@ const latest = await listJobs(db, {
 
 **Enqueueing**
 
-- **Derive `dedupeKey` from business identity**, such as `welcome:${user.id}` or `invoice.paid:${invoice.id}`, never from a random value. A retried request then finds its job instead of creating a second one. Keys are permanent per tenant, so to send something again on purpose, put the reason in the key (`reminder:${user.id}:${week}`).
+- **Derive `dedupeKey` from business identity**, such as `welcome:${user.id}` or `invoice.paid:${invoice.id}`. Keys are unique per tenant for the lifetime of the job row. To send something again on purpose, include the occurrence in the key (`reminder:${user.id}:${week}`).
 - **Check the `enqueue` result and throw on a rejection,** or use `strictEnqueue: true`. `invalid_payload` and `dedupe_conflict` are returned, not thrown by default; ignore them and the business row commits without its job.
 - **Pass the top-level `db` to `outbox.transaction`**, not a `tx`, or the nudge goes out before the real commit.
 - **Validate at the edge with the job's own schema** (`welcomeEmail.payload`) so a bad request fails before it opens a transaction, as in [the example Worker](examples/worker/src/index.ts).
@@ -1015,7 +1056,7 @@ const latest = await listJobs(db, {
 - **Make every handler idempotent.** Delivery is at-least-once: pass `ctx.idempotencyKey` to providers that dedupe, or record what you've done and check it first.
 - **Pass `ctx.signal` to every I/O call.** It fires once the attempt has been settled as `timeout`; a handler that ignores it keeps running after its attempt is already retried. A result after it is discarded: to stop early and still return `ok()`, watch `ctx.remainingMs()` ([long work](#long-work-stopping-at-the-deadline)).
 - **Return outcomes for errors you understand.** `fail` for permanent errors (4xx, validation), `retry({ after })` for `Retry-After`, `cancel` when the work is moot. Leave `classify`'s default `retry` for the unexpected.
-- **Set `timeoutMs` close to the real worst case.** The lease is derived from it, so an overgenerous timeout delays crash recovery, and a long lease can't run on the cron sweep.
+- **Set `timeoutMs` close to the real worst case.** An overgenerous timeout delays crash recovery and leaves less room for other work in a sweep.
 - **Never await an external call inside a database transaction**, whether yours or the one in `ok({ commit })` and `onTransition`. Do the network call first, then commit the bookkeeping.
 - **Build clients per invocation through `deps`**, never at module scope, so each invocation uses its own `env` and connections.
 
@@ -1069,12 +1110,12 @@ export const outboxFor = (env: Env) =>
 | `queue`              | One Queue, or one per lane. Without it, jobs run on the cron sweep only.                                                                                                                                     |
 | `lanes`              | Connections per invocation. Default 1.                                                                                                                                                                       |
 | `version`            | e.g. `env.CF_VERSION_METADATA`. Gates newer jobs from older deploys during a rollout.                                                                                                                        |
-| `events`             | Structured event sink. Misconfigurations surface here (`nudge_skipped`, `settle_failed`, `infra_error`).                                                                                                     |
+| `events`             | Structured event sink. Dispatch ignores throws and observes rejected promises without waiting. Handle delivery and retries for your own telemetry.                                                           |
 | `onTransition`       | Hook run inside the settle transaction. A throw rolls back and retries the job.                                                                                                                              |
 | `redactError`        | Scrub error messages before they are persisted.                                                                                                                                                              |
 | `warnAtStreak`       | Emit an event when the same error code repeats this many times.                                                                                                                                              |
-| `recordNudges`       | Record nudge results on the row (on the lane's idle connection when it holds one). Cron handoff nudges are always recorded: their cooldown reads `nudge_sent_at`.                                            |
-| `operationTimeoutMs` | Bound for one operator action (`cancel`, `replay`, `retryNow`, …): acquisition, SQL and close. Past it the connection is destroyed and the call rejects. Default 60 s.                                       |
+| `recordNudges`       | Record results on the row. Handoffs, forwards and version redirects always track cooldown. Handler continuations reuse `ctx.db`. Other producers need a free connection after commit.                        |
+| `operationTimeoutMs` | Acquisition, SQL and cleanup budget per operator call. Default 60 s. Timed-out SQL rejects. A stalled close discards the session and preserves completed work. Also caps producer notifications.             |
 | `maxPayloadBytes`    | Largest payload accepted, as JSON bytes. Default 256 KiB; larger ones return `invalid_payload`.                                                                                                              |
 | `maxMetadataBytes`   | Largest metadata accepted, as JSON bytes. Minimum 2 bytes for an empty object. Default 256 KiB; non-JSON or larger values return `invalid_payload`. Metadata is durable and read with claims and inspection. |
 | `strictEnqueue`      | `true`: enqueues throw `EnqueueRefusedError` instead of returning `invalid_payload` / `dedupe_conflict`, and `createOutbox` returns a `StrictOutbox`. Default `false`.                                       |
@@ -1105,7 +1146,7 @@ Optionally implement `isBroken()`, true once the session is known dead (e.g. its
 | `./cloudflare` | `createQueueHandler`, `createScheduledHandler` (with `schedules`), `createDlqHandler`, `defineSchedule` |
 | `./pg`         | `createPgConnector` (Hyperdrive), `createPgPoolConnector`                                               |
 | `./drizzle`    | Drizzle tables, `verifyOutboxSchema`                                                                    |
-| `./sql`        | `OUTBOX_MIGRATIONS` for non-drizzle-kit setups                                                          |
+| `./sql`        | `OUTBOX_MIGRATIONS` and the optional `OUTBOX_PERFORMANCE_MIGRATION`                                     |
 | `./inspect`    | Read-only operator queries, backlog evaluation                                                          |
 | `./testing`    | `createOutboxTestDatabase` (pglite), `createTestClock`, `runUntilIdle`                                  |
 

@@ -20,9 +20,21 @@ export function decodeMessage(body: unknown): DecodedMessage {
 
   if (candidate['type'] === 'nudge') {
     const ids = readNudgeIds(candidate['ids']);
+    const versionRedirect = candidate['versionRedirect'];
+    if (
+      versionRedirect !== undefined &&
+      (typeof versionRedirect !== 'number' ||
+        !Number.isSafeInteger(versionRedirect) ||
+        versionRedirect < 0)
+    ) {
+      return reject('malformed', body);
+    }
 
     if (ids) {
-      return { ok: true, message: { v: 1, type: 'nudge', ids } };
+      return {
+        ok: true,
+        message: { v: 1, type: 'nudge', ids, ...(versionRedirect ? { versionRedirect } : {}) },
+      };
     }
 
     return reject('malformed', body);

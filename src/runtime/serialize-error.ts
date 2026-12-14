@@ -1,3 +1,5 @@
+import { errorMessage } from '../core/error-message';
+
 export interface SerializedError {
   name: string;
   message: string;
@@ -10,14 +12,25 @@ const MAX_CAUSE_DEPTH = 5;
 
 // Not redacted: events go to operators; only the persisted copy is sanitized.
 export function serializeError(error: unknown, depth = 0): SerializedError {
+  const message = errorMessage(error);
+  try {
+    return describeError(error, message, depth);
+  } catch {
+    // Even a real Error can have throwing getters for stack, cause or other details.
+    return { name: 'Error', message };
+  }
+}
+
+function describeError(error: unknown, message: string, depth: number): SerializedError {
   if (!(error instanceof Error)) {
-    return { name: 'NonError', message: safeString(error) };
+    return { name: 'NonError', message };
   }
 
-  const serialized: SerializedError = { name: error.name, message: error.message };
+  const { name, stack, cause } = error;
+  const serialized: SerializedError = { name: typeof name === 'string' ? name : 'Error', message };
 
-  if (error.stack !== undefined) {
-    serialized.stack = error.stack;
+  if (typeof stack === 'string') {
+    serialized.stack = stack;
   }
 
   const code = (error as { code?: unknown }).code;
@@ -26,17 +39,9 @@ export function serializeError(error: unknown, depth = 0): SerializedError {
     serialized.code = code;
   }
 
-  if (error.cause !== undefined && depth + 1 < MAX_CAUSE_DEPTH) {
-    serialized.cause = serializeError(error.cause, depth + 1);
+  if (cause !== undefined && depth + 1 < MAX_CAUSE_DEPTH) {
+    serialized.cause = serializeError(cause, depth + 1);
   }
 
   return serialized;
-}
-
-function safeString(value: unknown) {
-  try {
-    return String(value);
-  } catch {
-    return '[unprintable]';
-  }
 }

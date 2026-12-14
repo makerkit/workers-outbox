@@ -1,14 +1,11 @@
 import type { AnyJob } from '../core/define-job';
-import type {
-  EnqueueRequest,
-  EnqueueResult,
-  Outbox,
-  ScopedEnqueue,
-} from '../runtime/create-outbox';
+import type { EnqueueRequest, Outbox, ScopedEnqueue } from '../runtime/create-outbox';
+import type { PendingNudges } from '../runtime/transaction-scope';
 import type { OutboxDb } from '../runtime/types';
 
 import { RUNTIME } from '../runtime/create-outbox';
 import { isTransientDbError } from '../runtime/db-errors';
+import { DeadlineExceededError } from '../runtime/deadline';
 import { serializeError } from '../runtime/serialize-error';
 
 /** One firing of a schedule's cron. */
@@ -104,41 +101,33 @@ export async function runSchedules(
   deadlineAt: number,
 ) {
   const runtime = outbox[RUNTIME];
-  const scheduledAt = new Date(scheduledAtMs);
+  const instant = new Date(scheduledAtMs);
+  const scheduledAt = Number.isFinite(instant.getTime()) ? instant.toISOString() : null;
   const due = schedules.filter((schedule) => schedule.cron === cron);
+  const notifications: PendingNudges[] = [];
 
   for (const schedule of due) {
     const name = nameOf(schedule);
-    const occurrence = { scheduledAt, cron: schedule.cron };
-    const tally = { created: 0, existing: 0, rejected: 0 };
+    // Date setters mutate even a readonly property. Give every callback its own copy.
+    const occurrence = () => ({ scheduledAt: new Date(scheduledAtMs), cron: schedule.cron });
 
     for (let attempt = 1; ; attempt++) {
-      tally.created = tally.existing = tally.rejected = 0;
-
       try {
-        // Commits on this connection, but nudges only once it is released: recording a nudge may
-        // check out another client, which a full pool would make wait on this one.
-        const { pending } = await runtime.withConnection(
+        if (scheduledAt === null) throw new RangeError('invalid scheduledTime');
+        if (runtime.nowMs() >= deadlineAt) throw new DeadlineExceededError('scheduling window');
+
+        const { pending, tally } = await runtime.withConnection(
           (connection) =>
             runtime.collectTransaction(connection.db, async (tx, enqueue) => {
-              const counted: ScopedEnqueue<readonly AnyJob[]> = async (job, request) => {
-                const result = await enqueue(job, request);
-                count(tally, result);
-
-                return result;
-              };
-
               if ('run' in schedule) {
-                await schedule.run({ ...occurrence, tx, enqueue: counted });
+                await schedule.run({ ...occurrence(), tx, enqueue });
 
                 return;
               }
 
-              const result = await counted(schedule.job, {
-                payload: schedule.payload(occurrence),
-                dedupeKey:
-                  schedule.dedupeKey?.(occurrence) ??
-                  `schedule:${name}:${scheduledAt.toISOString()}`,
+              const result = await enqueue(schedule.job, {
+                payload: schedule.payload(occurrence()),
+                dedupeKey: schedule.dedupeKey?.(occurrence()) ?? `schedule:${name}:${scheduledAt}`,
                 ...(schedule.tenantKey === undefined ? {} : { tenantKey: schedule.tenantKey }),
               });
 
@@ -150,16 +139,15 @@ export async function runSchedules(
           deadlineAt,
         );
 
-        // Committed: the outcome is settled before the best-effort nudge, which never throws.
+        if (pending.length > 0) notifications.push(pending);
         runtime.emit({
           type: 'schedule_ran',
           name,
           cron: schedule.cron,
-          scheduledAt: scheduledAt.toISOString(),
+          scheduledAt,
           ...tally,
           attempts: attempt,
         });
-        await runtime.nudgePending(pending, deadlineAt);
         break;
       } catch (error) {
         const delay = RETRY_DELAYS_MS[attempt - 1];
@@ -177,25 +165,20 @@ export async function runSchedules(
           severity: 'error',
           name,
           cron: schedule.cron,
-          scheduledAt: scheduledAt.toISOString(),
+          scheduledAt: scheduledAt ?? 'Invalid Date',
           attempts: attempt,
-          error: serializeError(error),
+          error: serializeError(
+            error instanceof DeadlineExceededError && runtime.nowMs() >= deadlineAt
+              ? new DeadlineExceededError('scheduling window')
+              : error,
+          ),
         });
         break;
       }
     }
   }
-}
 
-function count(
-  tally: { created: number; existing: number; rejected: number },
-  result: EnqueueResult,
-) {
-  if (result.status === 'created') {
-    tally.created++;
-  } else if (result.status === 'exists') {
-    tally.existing++;
-  } else {
-    tally.rejected++;
-  }
+  // A slow queue must never spend the time another occurrence needs to commit. All
+  // transaction connections have also been released before any nudge can need one.
+  await runtime.nudgeSchedules(notifications, deadlineAt);
 }

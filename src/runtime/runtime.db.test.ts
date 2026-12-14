@@ -111,6 +111,75 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
   }
 
   describe('outcomes', () => {
+    it('keeps a provider retry named lease_expired on the handled attempt budget', async () => {
+      const t = setup({ jobOptions: { retry: { maxAttempts: 2 } } });
+      t.state.behavior = async () => retry({ code: 'lease_expired', after: 60_000 });
+      const id = await t.enqueue();
+
+      expect(await t.runtime.drain(BUDGET, 'sweep')).toMatchObject({ claimed: 1, retrying: 1 });
+      expect(await jobRow(driver, id)).toMatchObject({
+        last_error_code: 'handler_lease_expired',
+        spent_attempts: 1,
+      });
+      expect(t.of('transition')[0]?.delayMs).toBe(60_000);
+      t.clock.advance(60_000);
+      expect(await t.runtime.drain(BUDGET, 'sweep')).toMatchObject({ dead: 1 });
+      expect(await jobRow(driver, id)).toMatchObject({
+        terminal_reason: 'exhausted',
+        spent_attempts: 2,
+      });
+    });
+
+    it('persists terminal outcomes and operator cancellations containing NUL', async () => {
+      const t = setup();
+      t.state.behavior = async ({ n }) =>
+        n === 1 ? fail({ code: 'bad\0value' }) : cancel({ reason: 'done\0now' });
+      const failed = await t.enqueue(1);
+      const cancelled = await t.enqueue(2);
+      const operator = await t.enqueue(3);
+      const bulk = await t.enqueue(4);
+      expect(await t.outbox.cancel({ id: operator }, 'done\0now')).toBe('cancelled');
+      expect(await t.outbox.cancelMany([bulk], 'done\0now')).toEqual({ [bulk]: 'cancelled' });
+      expect(await t.runtime.drain(BUDGET, 'sweep')).toMatchObject({
+        dead: 1,
+        cancelled: 1,
+        settleFailed: 0,
+      });
+      expect(await jobRow(driver, failed)).toMatchObject({
+        status: 'dead',
+        last_error_code: 'bad\uFFFDvalue',
+      });
+      expect(await attemptRows(driver, failed)).toMatchObject([
+        { outcome: 'failed', code: 'bad\uFFFDvalue' },
+      ]);
+      for (const id of [cancelled, operator, bulk]) {
+        expect(await jobRow(driver, id)).toMatchObject({
+          status: 'cancelled',
+          terminal_reason: 'done\uFFFDnow',
+        });
+      }
+    });
+
+    it('isolates async event rejections without waiting for slow telemetry', async () => {
+      const { job, lanes, clock } = setup();
+      let observed = false;
+      const outbox = createOutbox({
+        jobs: [job],
+        connect: lanes.connect,
+        clock,
+        events: async (event) => {
+          if (event.type === 'enqueued') return new Promise<void>(() => {});
+          observed = true;
+          throw new Error('telemetry unavailable');
+        },
+      });
+      await outbox.enqueue(driver.db, job, { payload: { n: 1 }, dedupeKey: 'events' });
+      expect(await outbox[RUNTIME].drain(BUDGET, 'sweep')).toMatchObject({ succeeded: 1 });
+      // Let an unhandled rejection reach Vitest if the emitter did not catch it.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(observed).toBe(true);
+    });
+
     // port: submission-job.repository.db:114
     // port: process-submission-outbox.service:71
     it('settles ok() as succeeded and closes the attempt', async () => {
@@ -232,6 +301,59 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
   });
 
   describe('thrown errors', () => {
+    it.each(['ECONNRESET', 'ETIMEDOUT'])('keeps the healthy lane for provider %s', async (code) => {
+      const t = setup({ jobOptions: { classify: () => retry({ code: 'provider_down' }) } });
+      t.state.behavior = async () => {
+        throw Object.assign(new Error('provider disconnected'), { code });
+      };
+      const id = await t.enqueue();
+
+      await t.runtime.processNudge([id], BUDGET);
+
+      expect(t.lanes.ends).toEqual([{ connection: 1, how: 'close' }]);
+      expect(await jobRow(driver, id)).toMatchObject({
+        status: 'retrying',
+        last_error_code: 'provider_down',
+        spent_attempts: 1,
+      });
+    });
+
+    it('settles an unprintable rejection through the default classifier', async () => {
+      const t = setup();
+      t.state.behavior = async () => {
+        throw Object.create(null);
+      };
+      const id = await t.enqueue();
+
+      await t.runtime.processNudge([id], BUDGET);
+
+      expect(await jobRow(driver, id)).toMatchObject({
+        status: 'retrying',
+        last_error_code: 'unexpected',
+        last_error_message: '[unprintable]',
+        spent_attempts: 1,
+      });
+    });
+
+    it('preserves a permanent failure without storing raw text when redaction throws', async () => {
+      const t = setup({
+        redactError: () => {
+          throw new Error('redactor unavailable');
+        },
+      });
+      t.state.behavior = async () => fail({ code: 'invalid', message: 'sensitive details' });
+      const id = await t.enqueue();
+
+      await t.runtime.processNudge([id], BUDGET);
+
+      expect(await jobRow(driver, id)).toMatchObject({
+        status: 'dead',
+        last_error_code: 'invalid',
+        last_error_message: '[redaction failed]',
+      });
+      expect(await attemptRows(driver, id)).toMatchObject([{ message: '[redaction failed]' }]);
+    });
+
     // port: token-replay-window.dispatcher:94
     it('persists the classified code of a thrown error', async () => {
       const t = setup({ jobOptions: { classify: () => retry({ code: 'token_replay' }) } });
@@ -336,6 +458,37 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
   });
 
   describe('budgets and events', () => {
+    it.each([
+      ['brief', 'long', 3],
+      ['long', 'brief', 10],
+    ] as const)(
+      'keeps the widest sticky allowance across %s then %s',
+      async (first, second, initial) => {
+        const t = setup({
+          jobOptions: {
+            retry: {
+              maxAttempts: 2,
+              perCode: {
+                brief: { maxAttempts: 3, sticky: true },
+                long: { maxAttempts: 10, sticky: true },
+              },
+            },
+          },
+        });
+        const id = await t.enqueue();
+        for (const code of [first, second, 'ordinary']) {
+          t.state.behavior = async () => retry({ code, after: 0 });
+          await t.runtime.processNudge([id], BUDGET);
+        }
+        expect(await jobRow(driver, id)).toMatchObject({
+          status: 'retrying',
+          sticky_code: 'long',
+          spent_attempts: 3,
+        });
+        expect(t.of('transition').map((e) => e.maxAttempts)).toEqual([initial, 10, 10]);
+      },
+    );
+
     // port: process-submission-outbox.service:1570
     // port: process-submission-outbox.service:1523
     it('reports the final exhausted retry as dead, distinct from the retrying events before it', async () => {
@@ -952,12 +1105,12 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
       ]);
     });
 
-    it.each(['replay', 'replayMany'] as const)(
+    it.each(['replay', 'replayMany', 'retryNow'] as const)(
       '%s returns the committed result when a queue stalls',
       async (method) => {
         const t = setup();
         const id = await t.enqueue();
-        await t.outbox.cancel({ id }, 'operator');
+        if (method !== 'retryNow') await t.outbox.cancel({ id }, 'operator');
         const lanes = laneConnector(driver);
         const events = recordingEvents();
         let releasedAtSend = false;
@@ -973,7 +1126,9 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
             },
           },
         });
-        if (method === 'replay') {
+        if (method === 'retryNow') {
+          expect(await outbox.retryNow(id)).toBe('rescheduled');
+        } else if (method === 'replay') {
           expect(await outbox.replay(id)).toBe('replayed');
         } else {
           expect(await outbox.replayMany([id])).toEqual({ [id]: 'replayed' });
@@ -1098,6 +1253,57 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
       expect(await ledgerRows()).toBe(0);
     });
 
+    it('allows a classifier to replace a failed commit once', async () => {
+      const t = setup({ jobOptions: { classify: () => ok({ commit: writeLedger(id) }) } });
+      const id = await t.enqueue();
+      t.state.behavior = async () =>
+        ok({
+          commit: async (tx) => {
+            await writeLedger(id)(tx);
+            throw new Error('roll back the original write');
+          },
+        });
+
+      expect(await t.runtime.processNudge([id], BUDGET)).toMatchObject({ succeeded: 1 });
+      expect(t.state.calls).toBe(1);
+      expect(await ledgerRows()).toBe(1);
+    });
+
+    it('charges one attempt when a classifier repeatedly proposes a failing commit', async () => {
+      let commits = 0;
+      const t = setup({
+        jobOptions: {
+          retry: { maxAttempts: 1 },
+          classify: () => {
+            if (commits > 2) return fail({ code: 'test_guard' });
+            return ok({
+              commit: async (tx) => {
+                commits++;
+                await writeLedger(id)(tx);
+                await writeLedger(id)(tx);
+              },
+            });
+          },
+        },
+      });
+      const id = await t.enqueue();
+      t.state.behavior = async () => {
+        throw new Error('provider already processed');
+      };
+
+      expect(await t.runtime.processNudge([id], BUDGET)).toMatchObject({
+        dead: 1,
+        settleFailed: 0,
+      });
+      expect(commits).toBe(1);
+      expect(await ledgerRows()).toBe(0);
+      expect(await jobRow(driver, id)).toMatchObject({
+        terminal_reason: 'exhausted',
+        last_error_code: 'unexpected',
+        spent_attempts: 1,
+      });
+    });
+
     it('re-runs the commit in a fresh transaction after a transient fault, leaving one write', async () => {
       const faults = new SqlFaults();
       const t = setup({ faults });
@@ -1184,7 +1390,10 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
         { type: 'nudge_miss', jobId: created.id, result: 'newer_version' },
       ]);
       expect(sent).toEqual([
-        { message: { v: 1, type: 'nudge', ids: [created.id] }, delaySeconds: 5 },
+        {
+          message: { v: 1, type: 'nudge', ids: [created.id], versionRedirect: 1 },
+          delaySeconds: 5,
+        },
       ]);
     });
 
@@ -1202,6 +1411,70 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
   });
 
   describe('connection drops', () => {
+    it('still reads back a lost COMMIT reply after a replacement checkout also fails', async () => {
+      const faults = new SqlFaults();
+      faults.failAfterNextCommit(connectionReset);
+      const { job, state } = makeJob();
+      const events = recordingEvents();
+      const lanes = laneConnector(driver, faults);
+      let checkouts = 0;
+      const outbox = createOutbox({
+        jobs: [job],
+        clock: testClock(),
+        events: events.sink,
+        connect: async () => {
+          checkouts++;
+          if (checkouts === 2) throw connectionReset();
+          return lanes.connect();
+        },
+      });
+      await outbox.enqueue(driver.db, job, { payload: { n: 1 }, dedupeKey: 'lost-reply' });
+
+      const report = await outbox[RUNTIME].drain(BUDGET, 'sweep');
+
+      expect(report).toMatchObject({ succeeded: 1, leaseLost: 0, errored: 0 });
+      expect(state.calls).toBe(1);
+      expect(events.of('settle_retried').map((e) => e.retry)).toEqual([1, 2]);
+      expect(lanes.ends).toEqual([
+        { connection: 1, how: 'destroy' },
+        { connection: 2, how: 'close' },
+      ]);
+    });
+
+    it('bounds reconnect failures before the first settlement statement', async () => {
+      const { job, state } = makeJob();
+      const events = recordingEvents();
+      const lanes = laneConnector(driver);
+      let checkouts = 0;
+      const outbox = createOutbox({
+        jobs: [job],
+        clock: testClock(),
+        events: events.sink,
+        connect: async () => {
+          checkouts++;
+          if (checkouts > 1) throw connectionReset();
+          return { ...(await lanes.connect()), isBroken: () => state.calls > 0 };
+        },
+      });
+      const enqueued = await outbox.enqueue(driver.db, job, {
+        payload: { n: 1 },
+        dedupeKey: 'offline',
+      });
+      if (enqueued.status !== 'created') throw new Error('enqueue refused');
+
+      const report = await outbox[RUNTIME].processNudge([enqueued.id], BUDGET);
+
+      expect(report).toMatchObject({ settleFailed: 1, errored: 0 });
+      expect(state.calls).toBe(1);
+      expect(checkouts).toBe(8); // First checkout, failed replacement, six retries.
+      expect(events.of('settle_retried')).toHaveLength(6);
+      expect(events.of('settle_failed')).toHaveLength(1);
+      expect(await jobRow(driver, enqueued.id)).toMatchObject({
+        status: 'processing',
+        spent_attempts: 0,
+      });
+    });
+
     it('retries a settle whose connection dropped on a fresh connection, running the handler once', async () => {
       const faults = new SqlFaults();
       const t = setup({ faults });
@@ -1350,6 +1623,31 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
   });
 
   describe('nudge', () => {
+    it.each([true, false])(
+      'preserves the committed result on an unprintable send failure (record %s)',
+      async (recordNudges) => {
+        const { job } = makeJob();
+        const events = recordingEvents();
+        const outbox = createOutbox({
+          jobs: [job],
+          connect: laneConnector(driver).connect,
+          queue: recordingQueue({ fail: () => Object.create(null) }).queue,
+          recordNudges,
+          events: events.sink,
+        });
+        const result = await outbox.transaction(driver.db, (_tx, enqueue) =>
+          enqueue(job, { payload: { n: 1 }, dedupeKey: 'after-commit' }),
+        );
+        if (result.status !== 'created') throw new Error('expected enqueue to commit');
+
+        expect(await jobRow(driver, result.id)).toMatchObject({
+          status: 'pending',
+          last_nudge_error: recordNudges ? '[unprintable]' : null,
+        });
+        expect(events.of('nudge_failed')).toMatchObject([{ error: { message: '[unprintable]' } }]);
+      },
+    );
+
     // port: nudge-bulk-jobs:155
     it('nudge([]) sends and emits nothing', async () => {
       const t = setup();

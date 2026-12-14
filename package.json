@@ -55,6 +55,7 @@
     "db:down": "docker compose down",
     "test:pg": "OUTBOX_PG_URLS=postgres://postgres:outbox@localhost:55417/outbox_test vitest run",
     "check:readme": "node scripts/check-readme.mjs",
+    "check:package": "node scripts/check-package.mjs",
     "test:example": "OUTBOX_PG_URLS=postgres://postgres:outbox@localhost:55417/outbox_test vitest run --config examples/worker/vitest.config.ts",
     "test:load": "OUTBOX_LOAD=1 OUTBOX_PG_URLS=postgres://postgres:outbox@localhost:55417/outbox_test vitest run src/load --testTimeout=600000 --hookTimeout=120000"
   },
@@ -63,7 +64,7 @@
   },
   "peerDependencies": {
     "@electric-sql/pglite": ">=0.5.0",
-    "drizzle-orm": ">=0.45.0",
+    "drizzle-orm": ">=0.45.0 || 1.0.0-rc.4",
     "pg": ">=8.15.0"
   },
   "peerDependenciesMeta": {

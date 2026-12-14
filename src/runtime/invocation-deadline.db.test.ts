@@ -164,6 +164,47 @@ describe('A1: a claim that arrives too late never starts the handler', () => {
 });
 
 describe('A2: every awaited dependency is bounded', () => {
+  it('discards a stuck continuation recorder and settles the parent on a fresh session', async () => {
+    const stalled = intercepting(/nudge_sent_at = /, () => never());
+    const events = recordingEvents();
+    const child = defineJob({
+      kind: 'child',
+      payload: z.number(),
+      timeoutMs: 1000,
+      handle: async () => ok(),
+    });
+    const parent = defineJob({
+      kind: 'parent',
+      payload: z.number(),
+      timeoutMs: 2000,
+      handle: async (_, ctx) => {
+        await outbox.transaction(ctx.db, (_tx, enqueue) =>
+          enqueue(child, { payload: 1, dedupeKey: 'child' }),
+        );
+        return ok();
+      },
+    });
+    const outbox = createOutbox({
+      jobs: [parent, child],
+      connect: stalled.connect,
+      clock: testClock(),
+      operationTimeoutMs: 100,
+      queue: recordingQueue().queue,
+      recordNudges: true,
+      events: events.sink,
+    });
+    const id = await idOf(outbox.enqueue(driver.db, parent, { payload: 1, dedupeKey: 'parent' }));
+    const report = await outbox[RUNTIME].processNudge([id], BUDGET);
+    expect(report.succeeded).toBe(1);
+    expect(events.of('infra_error')).toContainEqual(
+      expect.objectContaining({ operation: 'record_nudge' }),
+    );
+    expect(stalled.ends).toEqual([
+      { connection: 1, how: 'destroy' },
+      { connection: 2, how: 'close' },
+    ]);
+  });
+
   it('bounds post-settle nudge bookkeeping and destroys the lane it stalled', async () => {
     const clock = testClock();
     const events = recordingEvents();
@@ -383,6 +424,38 @@ describe('A3: recovery shares a time budget', () => {
 });
 
 describe('A2: operator actions are bounded too', () => {
+  it('bounds stalled close without rejecting committed SQL or sending a late nudge', async () => {
+    const job = defineJob({
+      kind: 'bounded.close',
+      timeoutMs: 1000,
+      payload: z.number(),
+      handle: async () => ok(),
+    });
+    const queue = recordingQueue();
+    let destroyed = false;
+    const outbox = createOutbox({
+      jobs: [job],
+      clock: testClock(),
+      queue: queue.queue,
+      operationTimeoutMs: 150,
+      connect: async () => ({
+        db: driver.db as OutboxDb,
+        close: () => never(),
+        destroy: async () => {
+          destroyed = true;
+        },
+      }),
+    });
+    const id = await idOf(
+      outbox.enqueue(driver.db, job, { payload: 1, dedupeKey: 'close', delayMs: 60_000 }),
+    );
+    const start = Date.now();
+    expect(await outbox.retryNow(id)).toBe('rescheduled');
+    expect(Date.now() - start).toBeLessThan(1000);
+    expect(destroyed).toBe(true);
+    expect(queue.sent).toHaveLength(0);
+  });
+
   it('bounds an operator action whose SQL stalls, and destroys its connection', async () => {
     const stalled = intercepting(/UPDATE "outbox"."job" SET status = 'cancelled'/, () => never());
     const job = defineJob({

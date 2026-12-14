@@ -1,6 +1,6 @@
 import { readFileSync, rmSync } from 'node:fs';
 import { builtinModules } from 'node:module';
-import { defineConfig } from 'rolldown';
+import { defineConfig, type Plugin } from 'rolldown';
 import { dts } from 'rolldown-plugin-dts';
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as {
@@ -20,6 +20,24 @@ const isExternal = (id: string) =>
   builtinModules.includes(id) ||
   externalPackages.some((name) => id === name || id.startsWith(`${name}/`));
 
+// Drizzle 0.45 and 1.x infer different private column builder types. Have TypeScript
+// infer the schema from its definition against the installed peer. Runtime imports
+// still resolve to the bundled JavaScript, including on Node without TS support.
+const schemaTypes: Plugin = {
+  name: 'outbox-schema-types',
+  resolveId(id, importer) {
+    if (id === './schema' && importer?.endsWith('/drizzle/index.d.ts')) {
+      return { id: './drizzle/schema.js', external: true };
+    }
+  },
+  generateBundle() {
+    for (const fileName of ['drizzle/schema.ts', 'core/status.ts', 'sql/sql-list.ts']) {
+      const source = readFileSync(new URL(`./src/${fileName}`, import.meta.url), 'utf8');
+      this.emitFile({ type: 'asset', fileName, source });
+    }
+  },
+};
+
 rmSync(new URL('./dist', import.meta.url), { recursive: true, force: true });
 
 export default defineConfig({
@@ -34,7 +52,7 @@ export default defineConfig({
   },
   platform: 'node',
   external: isExternal,
-  plugins: [dts()],
+  plugins: [schemaTypes, dts()],
   output: {
     dir: 'dist',
     format: 'esm',

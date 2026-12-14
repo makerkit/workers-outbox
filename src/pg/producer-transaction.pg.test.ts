@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { defineJob } from '../core/define-job';
 import { ok } from '../core/outcome';
 import { createPgPoolConnector } from '../pg';
-import { createOutbox } from '../runtime/create-outbox';
+import { createOutbox, EnqueueRefusedError } from '../runtime/create-outbox';
 import { recordingQueue } from '../runtime/runtime-harness.test-support';
 import { pgSuiteDrivers, pgUrls } from '../test-support/drivers';
 import { isGuardedPgClient } from './guard-client';
@@ -31,6 +31,211 @@ function producerDatabase(pool: Pool, replica: Pool, mode: string) {
 describe.skipIf(pgUrls().length === 0).each(pgSuiteDrivers())(
   'producer rollback on $name',
   ({ create }) => {
+    it.each(['pool', 'bound client'])(
+      'discards a %s transaction when a logger prevents rollback reaching the driver',
+      async (mode) => {
+        const driver = await create();
+        const pool = new Pool({ ...driver.pool.options, max: 1, connectionTimeoutMillis: 1000 });
+        let client = mode === 'bound client' ? await pool.connect() : undefined;
+        let failRollback = true;
+        const db = drizzle({
+          client: client ?? pool,
+          logger: {
+            logQuery(query) {
+              if (query === 'rollback' && failRollback) {
+                failRollback = false;
+                throw new Error('logger failed');
+              }
+            },
+          },
+        });
+        if (client) db.transaction = db.transaction.bind(db);
+        const job = defineJob({
+          kind: 'receipt',
+          payload: z.number(),
+          timeoutMs: 1000,
+          handle: async () => ok(),
+        });
+        const outbox = createOutbox({ jobs: [job], connect: createPgPoolConnector(pool) });
+        const write = (id: number, target = db) =>
+          outbox.transaction(target, async (tx, enqueue) => {
+            await tx.execute(sql`INSERT INTO orders VALUES (${id})`);
+            await enqueue(job, { payload: id, dedupeKey: String(id) });
+            if (id === 1) {
+              // The last successful command is also tagged ROLLBACK. It covers
+              // only the savepoint and must never certify the outer transaction.
+              await expect(
+                tx.transaction(async () => {
+                  throw new Error('undo step');
+                }),
+              ).rejects.toThrow('undo step');
+              throw new Error('order rejected');
+            }
+          });
+        try {
+          await driver.pool.query('CREATE TABLE orders (id int)');
+          await expect(write(1)).rejects.toThrow();
+          expect(failRollback).toBe(false);
+          if (client) {
+            await expect(client.query('SELECT 1')).rejects.toThrow();
+            client.release(true);
+            client = undefined;
+          }
+          await write(2, drizzle({ client: pool }));
+          expect((await driver.pool.query('SELECT id FROM orders')).rows).toEqual([{ id: 2 }]);
+          expect((await driver.pool.query('SELECT dedupe_key FROM outbox.job')).rows).toEqual([
+            { dedupe_key: '2' },
+          ]);
+        } finally {
+          client?.release(true);
+          await pool.end();
+          await driver.close();
+        }
+      },
+    );
+
+    it('aborts the parent if rollback to a savepoint fails and the caller catches it', async () => {
+      const driver = await create();
+      const db = drizzle({
+        client: driver.pool,
+        logger: {
+          logQuery(query) {
+            if (query.startsWith('rollback to savepoint')) throw new Error('logger failed');
+          },
+        },
+      });
+      const job = defineJob({
+        kind: 'savepoint.receipt',
+        payload: z.number(),
+        timeoutMs: 1000,
+        handle: async () => ok(),
+      });
+      const queue = recordingQueue();
+      const outbox = createOutbox({
+        jobs: [job],
+        queue: queue.queue,
+        connect: createPgPoolConnector(driver.pool),
+      });
+      try {
+        await driver.pool.query('CREATE TABLE orders (id int)');
+        await expect(
+          outbox.transaction(db, async (tx, enqueue) => {
+            await expect(
+              tx.transaction(async (nested) => {
+                await nested.execute(sql`INSERT INTO orders VALUES (1)`);
+                await enqueue(job, { payload: 1, dedupeKey: 'first' });
+                throw new Error('abort step');
+              }),
+            ).rejects.toThrow();
+            await tx.execute(sql`INSERT INTO orders VALUES (2)`);
+            await enqueue(job, { payload: 2, dedupeKey: 'second' });
+          }),
+        ).rejects.toThrow(/savepoint cleanup failed/);
+        expect((await driver.pool.query('SELECT id FROM orders')).rows).toEqual([]);
+        expect((await driver.pool.query('SELECT id FROM outbox.job')).rows).toEqual([]);
+        expect(queue.sent).toEqual([]);
+      } finally {
+        await driver.close();
+      }
+    });
+
+    it.each(['stock', 'bound'])(
+      'rejects overlapping producers on one client (%s)',
+      async (mode) => {
+        const driver = await create();
+        const client = await driver.pool.connect();
+        const db = drizzle({ client });
+        const other = drizzle({ client });
+        if (mode === 'bound') db.transaction = db.transaction.bind(db);
+        try {
+          await driver.pool.query('CREATE TABLE orders (id int)');
+          await expect(
+            producerTransaction(db, async (tx) => {
+              await tx.execute(sql`INSERT INTO orders VALUES (1)`);
+              await expect(producerTransaction(other, async () => 2)).rejects.toThrow(
+                /overlapping/,
+              );
+              await expect(producerTransaction(db, async () => 2)).rejects.toThrow(/overlapping/);
+              throw new Error('rejected');
+            }),
+          ).rejects.toThrow('rejected');
+          await producerTransaction(other, async (tx) =>
+            tx.execute(sql`INSERT INTO orders VALUES (2)`),
+          );
+          expect((await driver.pool.query('SELECT id FROM orders')).rows).toEqual([{ id: 2 }]);
+        } finally {
+          client.release(true);
+          await driver.close();
+        }
+      },
+    );
+
+    it.each(['transaction', 'savepoint'])(
+      'blocks a delayed Promise.all sibling after %s rollback',
+      async (scope) => {
+        const driver = await create();
+        const client = await driver.pool.connect();
+        const db = drizzle({ client });
+        let resume!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        const job = defineJob({
+          kind: 'delayed.validation',
+          payload: z.string().refine(async (value) => {
+            if (value === 'slow') await gate;
+            return value !== 'bad';
+          }),
+          timeoutMs: 1_000,
+          handle: async () => ok(),
+        });
+        const queue = recordingQueue();
+        const outbox = createOutbox({
+          jobs: [job],
+          strictEnqueue: true,
+          connect: createPgPoolConnector(driver.pool),
+          queue: queue.queue,
+        });
+        let delayed!: Promise<unknown>;
+        try {
+          await client.query('CREATE TEMP TABLE orders (id int)');
+          const write = outbox.transaction(db, async (tx, enqueue) => {
+            const step = async (inner: typeof tx) => {
+              await inner.execute(sql`INSERT INTO orders VALUES (1)`);
+              delayed = enqueue(job, { payload: 'slow', dedupeKey: 'order:1' });
+              await Promise.all([delayed, enqueue(job, { payload: 'bad', dedupeKey: 'bad' })]);
+            };
+            if (scope === 'transaction') return step(tx);
+            await expect(tx.transaction(step)).rejects.toBeInstanceOf(EnqueueRefusedError);
+            resume();
+            await expect(delayed).rejects.toThrow(/callback has finished/);
+            await tx.execute(sql`INSERT INTO orders VALUES (2)`);
+            await enqueue(job, { payload: 'ok', dedupeKey: 'order:2' });
+          });
+          if (scope === 'transaction') {
+            await expect(write).rejects.toBeInstanceOf(EnqueueRefusedError);
+            resume();
+            await expect(delayed).rejects.toThrow(/callback has finished/);
+            expect((await client.query('SELECT * FROM orders')).rows).toEqual([]);
+            expect((await client.query('SELECT id FROM outbox.job')).rows).toEqual([]);
+            expect(queue.sent).toHaveLength(0);
+          } else {
+            await write;
+            expect((await client.query('SELECT * FROM orders')).rows).toEqual([{ id: 2 }]);
+            const { rows } = await client.query('SELECT id, dedupe_key FROM outbox.job');
+            expect(rows).toMatchObject([{ dedupe_key: 'order:2' }]);
+            expect(queue.sent.map(({ message }) => message)).toEqual([
+              { v: 1, type: 'nudge', ids: [rows[0].id] },
+            ]);
+          }
+        } finally {
+          resume();
+          client.release(true);
+          await driver.close();
+        }
+      },
+    );
+
     it.each(['pool', 'checked-out client', 'replicas', 'bound transaction'] as const)(
       'a failed enqueue on a %s cannot commit with the next producer',
       async (mode) => {

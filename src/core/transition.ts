@@ -6,6 +6,8 @@ import {
   CLAIM_LATE_DELAY_MS,
   LEASE_EXPIRED_CODE,
   TIMEOUT_CODE,
+  handlerCode,
+  persistableText,
   type SettleOutcome,
 } from './outcome';
 import { MAX_RETRY_AFTER_MS, type RetryPolicy } from './retry-policy';
@@ -71,23 +73,29 @@ export function decideTransition(input: {
       return { to: 'succeeded', attemptOutcome: 'succeeded' };
 
     case 'cancel':
-      return { to: 'cancelled', reason: outcome.reason, attemptOutcome: 'cancelled' };
+      return {
+        to: 'cancelled',
+        reason: persistableText(outcome.reason),
+        attemptOutcome: 'cancelled',
+      };
 
-    case 'fail':
+    case 'fail': {
+      const code = handlerCode(outcome.code);
       return {
         to: 'dead',
         reason: 'failed',
-        code: outcome.code,
+        code,
         message: outcome.message ?? null,
-        codeStreak: nextStreak(job, outcome.code),
+        codeStreak: nextStreak(job, code),
         attemptOutcome: 'failed',
       };
+    }
 
     case 'retry':
       return decideRetry({
         job,
         policy,
-        code: outcome.code,
+        code: handlerCode(outcome.code),
         message: outcome.message ?? null,
         attemptOutcome: 'retry',
         afterMs: outcome.afterMs,
@@ -144,7 +152,7 @@ function decideRetry(input: {
   const codeStreak = nextStreak(job, code);
 
   // Crashes retry at once, spend no attempt budget, and leave the episode untouched.
-  if (attemptOutcome === 'lease_expired' || code === LEASE_EXPIRED_CODE) {
+  if (attemptOutcome === 'lease_expired') {
     const kept = episode(job.stickyCode ?? null);
 
     if (codeStreak >= policy.maxCrashes) {
@@ -163,7 +171,12 @@ function decideRetry(input: {
   }
 
   const rule = ownRule(policy, code);
-  const stickyCode = job.stickyCode ?? (rule?.sticky ? code : null);
+  let stickyCode = job.stickyCode ?? null;
+  if (rule?.sticky) {
+    // A later episode can extend the allowance, but cannot take earlier attempts away.
+    const carried = stickyCode === null ? 0 : (ownRule(policy, stickyCode)?.maxAttempts ?? 0);
+    if ((rule.maxAttempts ?? 0) > carried) stickyCode = code;
+  }
   const failure = { code, message, codeStreak, ...episode(stickyCode), attemptOutcome };
 
   const exhausted = (): Transition =>
@@ -202,8 +215,12 @@ function decideRetry(input: {
 const ownRule = (policy: RetryPolicy, code: string) =>
   Object.hasOwn(policy.codes, code) ? policy.codes[code] : undefined;
 
-function attemptCeiling(policy: RetryPolicy, code: string, stickyCode: string | null) {
-  const own = ownRule(policy, code)?.maxAttempts ?? policy.maxAttempts;
+export function attemptCeiling(
+  policy: RetryPolicy,
+  code: string | null,
+  stickyCode: string | null,
+) {
+  const own = code === null ? 0 : (ownRule(policy, code)?.maxAttempts ?? 0);
   const carried =
     stickyCode === null ? policy.maxAttempts : (ownRule(policy, stickyCode)?.maxAttempts ?? 0);
 

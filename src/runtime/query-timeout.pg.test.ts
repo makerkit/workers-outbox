@@ -91,6 +91,58 @@ describe.skipIf(pgUrls().length === 0).each(pgSuiteDrivers())(
       }
     });
 
+    it('retries a refused replacement checkout after a real commit callback read timeout', async () => {
+      const pool = new Pool({ ...driver.pool.options, max: 1, query_timeout: 150 });
+      pool.on('error', () => undefined);
+      const connect = createPgPoolConnector(pool);
+      const events = recordingEvents();
+      let checkouts = 0;
+      let handled = 0;
+      let commits = 0;
+      const job = defineJob({
+        kind: 'timeout.reconnect',
+        payload: z.number(),
+        timeoutMs: 1_000,
+        handle: async () => {
+          handled++;
+          return ok({
+            commit: async (tx) => {
+              commits++;
+              if (commits === 1) await tx.execute(sql`SELECT pg_sleep(0.5)`);
+              await tx.execute(sql`UPDATE timeout_effect SET value = value + 1 WHERE id = 1`);
+            },
+          });
+        },
+      });
+      const outbox = createOutbox({
+        jobs: [job],
+        events: events.sink,
+        connect: async () => {
+          checkouts++;
+          if (checkouts === 2) {
+            throw Object.assign(new Error('replacement refused'), { code: 'ECONNREFUSED' });
+          }
+          return connect();
+        },
+      });
+      try {
+        const enqueued = await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey: 'a' });
+        if (enqueued.status !== 'created') throw new Error('enqueue refused');
+        const report = await outbox[RUNTIME].processNudge([enqueued.id], {
+          maxJobs: 1,
+          deadlineMs: 60_000,
+        });
+        expect(report).toMatchObject({ succeeded: 1, settleFailed: 0 });
+        expect(handled).toBe(1);
+        expect(commits).toBe(2);
+        expect(checkouts).toBe(3);
+        expect(events.of('settle_retried').map((e) => e.retry)).toEqual([1, 2]);
+        expect((await driver.pool.query('SELECT value FROM timeout_effect')).rows[0].value).toBe(1);
+      } finally {
+        await pool.end();
+      }
+    });
+
     it('destroys a timed-out schedule transaction even when the callback catches the query error', async () => {
       const pool = new Pool({ ...driver.pool.options, max: 1, query_timeout: 100 });
       pool.on('error', () => undefined);

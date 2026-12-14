@@ -70,6 +70,41 @@ async function enqueue(
 }
 
 describe('R2: bookkeeping never needs a second connection', () => {
+  it('records a child nudge on the handler session after the producer commits', async () => {
+    const pool = singleSlotConnector(driver);
+    const child = defineJob({
+      kind: 'child',
+      payload: z.number(),
+      timeoutMs: 1000,
+      handle: async () => ok(),
+    });
+    let childId = '';
+    const parent = defineJob({
+      kind: 'parent',
+      payload: z.number(),
+      timeoutMs: 1000,
+      handle: async (_, ctx) => {
+        const result = await outbox.transaction(ctx.db, (_tx, send) =>
+          send(child, { payload: 1, dedupeKey: 'child' }),
+        );
+        if ('id' in result) childId = result.id;
+        return ok();
+      },
+    });
+    const outbox = createOutbox({
+      jobs: [parent, child],
+      connect: pool.connect,
+      recordNudges: true,
+      queue: recordingQueue().queue,
+      clock: testClock(),
+    });
+    const id = await enqueue(outbox, parent);
+    const report = await outbox[RUNTIME].processNudge([id], BUDGET);
+    expect(report.succeeded).toBe(1);
+    expect(pool.log).toEqual(['connect', 'close']);
+    expect((await jobRow(driver, childId))?.nudge_sent_at).toBeTruthy();
+  });
+
   it('stamps a retry nudge on the lane that settled it, inside a one-client pool', async () => {
     const pool = singleSlotConnector(driver);
     const job = defineJob({
@@ -94,7 +129,7 @@ describe('R2: bookkeeping never needs a second connection', () => {
     expect((await jobRow(driver, id))?.nudge_sent_at).not.toBeNull();
   });
 
-  it('retryNow stamps its nudge on its own connection', async () => {
+  it('retryNow releases the operator connection before recording its nudge', async () => {
     const pool = singleSlotConnector(driver);
     const job = defineJob({
       kind: 'r2.now',
@@ -113,7 +148,7 @@ describe('R2: bookkeeping never needs a second connection', () => {
     pool.log.length = 0;
 
     expect(await outbox.retryNow(id)).toBe('rescheduled');
-    expect(pool.log).toEqual(['connect', 'close']);
+    expect(pool.log).toEqual(['connect', 'close', 'connect', 'close']);
     expect((await jobRow(driver, id))?.nudge_sent_at).not.toBeNull();
   });
 
@@ -342,6 +377,28 @@ describe('R3: one settlement deadline', () => {
     expect(report).toMatchObject({ succeeded: 1, leaseLost: 0, settleFailed: 0 });
     expect(events.of('lease_lost')).toEqual([]);
     expect((await jobRow(driver, id))?.status).toBe('succeeded');
+  });
+
+  it('reads back SQLSTATE 40003 and sends the retry nudge for an applied transition', async () => {
+    const faults = new SqlFaults();
+    const queue = recordingQueue();
+    const job = defineJob({
+      kind: 'unknown.commit',
+      timeoutMs: 1000,
+      payload: z.number(),
+      handle: async () => retry({ code: 'busy', after: 3000 }),
+    });
+    const outbox = createOutbox({
+      jobs: [job],
+      clock: testClock(),
+      connect: laneConnector(driver, faults).connect,
+      queue: queue.queue,
+    });
+    const id = await enqueue(outbox, job);
+    faults.failAfterNextCommit(() => pgFault('40003'));
+    const report = await outbox[RUNTIME].processNudge([id], BUDGET);
+    expect(report).toMatchObject({ retrying: 1, leaseLost: 0 });
+    expect(queue.sent).toMatchObject([{ message: { ids: [id] } }]);
   });
 
   it('reads back a commit whose reply was lost to a dropped connection', async () => {

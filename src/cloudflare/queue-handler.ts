@@ -3,6 +3,7 @@ import type { Budget } from '../runtime/runtime';
 
 import { MAX_LEASE_MS } from '../core/define-job';
 import { RUNTIME } from '../runtime/create-outbox';
+import { DeadlineExceededError } from '../runtime/deadline';
 import { serializeError } from '../runtime/serialize-error';
 import { DEFAULT_INVOCATION_BUDGET_MS, MAX_INVOCATION_BUDGET_MS } from './limits';
 import { decodeMessage } from './message-codec';
@@ -58,13 +59,14 @@ export function createQueueHandler<Env, Ctx = unknown>(
     );
   }
 
-  const nudgeBudget = options.nudgeBudget ?? { maxJobs: 100, deadlineMs: invocationBudgetMs };
-
-  const drainBudget = options.drainBudget ?? DEFAULT_DRAIN_BUDGET;
+  const nudgeBudget = options.nudgeBudget
+    ? { ...options.nudgeBudget }
+    : { maxJobs: 100, deadlineMs: invocationBudgetMs };
+  const drainBudget = { ...(options.drainBudget ?? DEFAULT_DRAIN_BUDGET) };
   const lane = options.lane ?? 'default';
 
   for (const [name, budget] of Object.entries({ nudgeBudget, drainBudget })) {
-    if (!Number.isInteger(budget.maxJobs) || budget.maxJobs < 1) {
+    if (!Number.isSafeInteger(budget.maxJobs) || budget.maxJobs < 1) {
       throw new Error(
         `createQueueHandler: ${name}.maxJobs must be a positive integer, got ${budget.maxJobs}`,
       );
@@ -73,7 +75,7 @@ export function createQueueHandler<Env, Ctx = unknown>(
 
   // A nudge whose kind can never fit would re-nudge forever (only time-sliced misses are transient).
   if (
-    !Number.isFinite(nudgeBudget.deadlineMs) ||
+    !Number.isSafeInteger(nudgeBudget.deadlineMs) ||
     nudgeBudget.deadlineMs < MAX_LEASE_MS ||
     nudgeBudget.deadlineMs > invocationBudgetMs
   ) {
@@ -82,9 +84,13 @@ export function createQueueHandler<Env, Ctx = unknown>(
     );
   }
 
-  if (drainBudget.deadlineMs > invocationBudgetMs) {
+  if (
+    !Number.isSafeInteger(drainBudget.deadlineMs) ||
+    drainBudget.deadlineMs < 1 ||
+    drainBudget.deadlineMs > invocationBudgetMs
+  ) {
     throw new Error(
-      `createQueueHandler: drainBudget.deadlineMs must not exceed invocationBudgetMs (${invocationBudgetMs}), got ${drainBudget.deadlineMs}`,
+      `createQueueHandler: drainBudget.deadlineMs must be an integer in [1, ${invocationBudgetMs}], got ${drainBudget.deadlineMs}`,
     );
   }
 
@@ -124,9 +130,18 @@ export function createQueueHandler<Env, Ctx = unknown>(
       });
 
       try {
+        // Once the invocation expires, retry unprocessed messages without starting new I/O.
+        if (runtime.nowMs() >= deadlineAt) throw new DeadlineExceededError('queue invocation');
         if (body.type === 'nudge') {
-          // Out of time, its jobs come back as over_budget and are re-nudged to a fresh invocation.
-          await runtime.processNudge(body.ids, within(nudgeBudget), { lane }, { deadlineAt });
+          await runtime.processNudge(
+            body.ids,
+            within(nudgeBudget),
+            { lane },
+            {
+              deadlineAt,
+              versionRedirect: body.versionRedirect ?? 0,
+            },
+          );
         } else {
           const budget = within(drainBudget);
           const report = await runtime.drain(budget, 'drain', { lane }, { deadlineAt });

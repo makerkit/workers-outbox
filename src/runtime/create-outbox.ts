@@ -19,38 +19,34 @@ import {
   cancelJobs,
   replayJobs,
 } from '../store/outbox-store';
-import { acquireConnection, closeConnection, destroyConnection } from './connection';
-import { unwrap, untilDeadline } from './deadline';
+import { acquireConnection, closeConnection, discardConnection } from './connection';
+import { DeadlineExceededError, remainingBudget, unwrap, untilDeadline } from './deadline';
 import { createEmitter, type EventSink } from './events';
+import { handlerSession, type HandlerSession } from './execute-handler';
 import {
   createRuntime,
   DEFAULT_PHASE_DEADLINE_MS,
+  QUEUE_SEND_TIMEOUT_MS,
   type Runtime,
   type TransitionHook,
 } from './runtime';
-import {
-  MAX_QUEUE_DELAY_SECONDS,
-  systemClock,
-  type Clock,
-  type LaneConnection,
-  type QueueSender,
-} from './types';
+import { collectEnqueues, type Collected, type PendingNudges } from './transaction-scope';
+import { systemClock, type Clock, type LaneConnection, type QueueSender } from './types';
 
-type UnionToIntersection<U> = (U extends unknown ? (x: U) => void : never) extends (
-  x: infer I,
-) => void
-  ? I
+// Distribute over jobs, preserving alternatives within each job's own deps. Inferring
+// the shared parameter then intersects the requirements of the different jobs.
+type AcceptsJobDeps<T extends AnyJob> = T extends AnyJob
+  ? unknown extends JobDeps<T>
+    ? never
+    : (deps: JobDeps<T>) => void
   : never;
 
 /** What `deps` must satisfy: every registered job's needs at once. */
-export type DepsOf<J extends readonly AnyJob[]> = UnionToIntersection<JobDeps<J[number]>>;
+export type DepsOf<J extends readonly AnyJob[]> =
+  AcceptsJobDeps<J[number]> extends (deps: infer D) => void ? D : never;
 
-// Required as soon as one job declares deps; optional when none does.
-type DepsOption<D> = [D] extends [never]
-  ? { deps?: unknown }
-  : unknown extends D
-    ? { deps?: unknown }
-    : { deps: D };
+// A conflicting set of requirements (`never`) must remain impossible to supply.
+type DepsOption<D> = unknown extends D ? { deps?: unknown } : { deps: D };
 
 export type OutboxOptions<J extends readonly AnyJob[]> = OutboxBaseOptions<J> &
   DepsOption<NoInfer<DepsOf<J>>>;
@@ -63,11 +59,12 @@ export interface OutboxBaseOptions<J extends readonly AnyJob[]> {
   lanes?: number;
   /** One queue or one per lane; a lane without a queue is driven by cron only. */
   queue?: QueueSender | Readonly<Record<string, QueueSender>>;
-  /** Costs one connection per nudge. */
+  /** Record delivery results. Reuses an active handler or handoff connection when available. */
   recordNudges?: boolean;
   /**
    * Bound for one operator action (cancel, replay, retryNow, eraseTenant, …): acquisition, SQL
-   * and close. Past it the connection is destroyed and the call rejects. Default 60 s.
+   * and close. A stalled query rejects. A stalled close discards the session but
+   * preserves a committed result. Also caps producer notifications. Default 60 s.
    */
   operationTimeoutMs?: number;
   /**
@@ -297,18 +294,23 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     invocationDeadlineAt = Infinity,
   ): Promise<T> => {
     const deadlineAt = Math.min(clock.nowMs() + operationTimeoutMs, invocationDeadlineAt);
+    const remaining = remainingBudget(clock, deadlineAt);
     const connection = await acquireConnection(() => options.connect(), clock, deadlineAt);
+    if (!remaining()) {
+      discardConnection(connection);
+      throw new DeadlineExceededError('operator action');
+    }
     const running = Promise.resolve().then(() => work(connection));
-    const result = await untilDeadline(clock, running, deadlineAt);
+    const result = await untilDeadline(clock, running, clock.nowMs() + remaining());
 
     if (!result.done) {
       running.catch(() => undefined);
-      await destroyConnection(connection);
+      discardConnection(connection);
 
       return unwrap(result, 'operator action');
     }
 
-    await closeConnection(connection, result.error);
+    await closeConnection(connection, result.error, remaining());
 
     return unwrap(result, 'operator action');
   };
@@ -320,47 +322,44 @@ export function createOutbox<const J extends readonly AnyJob[]>(
   const collectTransaction = async <Tx extends SqlRunner, R>(
     db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
     work: (tx: Tx, enqueue: ScopedEnqueue<J>) => Promise<R>,
-  ): Promise<{ result: R; pending: PendingNudges }> => {
-    // Grouped by delay: a delayed job is nudged for when it falls due, not now, when its claim
-    // would only miss. Past the queue's 24 h ceiling no nudge is sent; the cron sweep runs it.
-    const pending: PendingNudges = new Map();
+  ): Promise<Collected<R>> =>
+    producerTransaction(db, (tx) => collectEnqueues(tx, work, outbox, clock));
 
-    const result = await producerTransaction(db, (tx) =>
-      work(tx, async (job, request) => {
-        const requestedDelay = request.delayMs;
-        const enqueued = await outbox.enqueue(tx, job, request);
-
-        if (enqueued.status === 'created') {
-          const delayMs = Number.isFinite(requestedDelay) ? Math.max(0, requestedDelay!) : 0;
-
-          // Rounded up: an early nudge misses, a late one by under a second is harmless.
-          const delaySeconds = Math.ceil(delayMs / 1_000);
-
-          if (delaySeconds <= MAX_QUEUE_DELAY_SECONDS) {
-            const group = pending.get(delaySeconds) ?? [];
-            group.push({ id: enqueued.id, kind: enqueued.kind });
-            pending.set(delaySeconds, group);
-          }
-        }
-
-        return enqueued;
-      }),
-    );
-
-    return { result, pending };
-  };
+  const notificationBudgetMs = Math.min(QUEUE_SEND_TIMEOUT_MS, operationTimeoutMs);
 
   /** Never throws: a nudge is best effort, the cron sweep is the backstop. */
-  const nudgePending = async (pending: PendingNudges, deadlineAt?: number) => {
-    for (const [delaySeconds, jobs] of pending) {
-      await runtime.nudge(jobs, delaySeconds, deadlineAt === undefined ? {} : { deadlineAt });
+  const nudgePending = async (
+    pending: PendingNudges,
+    deadlineAt: number,
+    remaining: () => number,
+    handler?: HandlerSession,
+  ) => {
+    if (!pending.length || !remaining()) return;
+    const now = clock.nowMs();
+    const groups = new Map<number, PendingNudges>();
+    for (const job of pending) {
+      // Later schedules and the transaction itself may have consumed the delay.
+      const delay = Math.max(0, Math.ceil((job.wakeAt - now) / 1_000));
+      const group = groups.get(delay) ?? [];
+      group.push(job);
+      groups.set(delay, group);
+    }
+    for (const [delay, jobs] of groups) {
+      if (!remaining()) break;
+      await runtime.nudge(jobs, delay, {
+        deadlineAt,
+        remaining,
+        wakeAt: now + delay * 1000,
+        ...(handler ? { handler } : {}),
+      });
     }
   };
 
-  const withReplayNudge = async <T>(
-    work: (db: SqlRunner, onReplayed: (jobs: { id: string; kind: string }[]) => void) => Promise<T>,
+  const withOperatorNudge = async <T>(
+    work: (db: SqlRunner, notify: (jobs: { id: string; kind: string }[]) => void) => Promise<T>,
   ) => {
     const deadlineAt = clock.nowMs() + operationTimeoutMs;
+    const remaining = remainingBudget(clock, deadlineAt);
     let jobs: { id: string; kind: string }[] = [];
     const result = await withConnection(
       (connection) =>
@@ -370,7 +369,7 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       deadlineAt,
     );
     // The SQL committed and its connection is free. Notification uses the remaining time.
-    await runtime.nudge(jobs, 0, { deadlineAt });
+    if (remaining()) await runtime.nudge(jobs, 0, { deadlineAt, remaining });
     return result;
   };
 
@@ -482,14 +481,22 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
       work: (tx: Tx, enqueue: ScopedEnqueue<J>) => Promise<R>,
     ): Promise<R> {
+      const handler = handlerSession(db);
       const { result, pending } = await collectTransaction(db, work);
-      await nudgePending(pending);
+      const deadlineAt = Math.min(
+        clock.nowMs() + notificationBudgetMs,
+        handler?.deadlineAt ?? Infinity,
+      );
+      await nudgePending(pending, deadlineAt, remainingBudget(clock, deadlineAt), handler);
 
       return result;
     },
 
     /** Call after commit; bare ids go to the default lane. Never throws. */
-    nudge: (jobs: readonly (string | { id: string; kind: string })[]) => runtime.nudge(jobs),
+    nudge: (jobs: readonly (string | { id: string; kind: string })[]) => {
+      const deadlineAt = clock.nowMs() + notificationBudgetMs;
+      return runtime.nudge(jobs, 0, { deadlineAt, remaining: remainingBudget(clock, deadlineAt) });
+    },
 
     cancel: async (
       ref: { id: string } | { dedupeKey: string; tenantKey: string | null },
@@ -506,7 +513,7 @@ export function createOutbox<const J extends readonly AnyJob[]>(
 
     replay: async (id: string, scope: TenantScope = {}) => {
       const tenant = tenantScope(scope);
-      return withReplayNudge((db, onReplayed) =>
+      return withOperatorNudge((db, onReplayed) =>
         replayJob(db, {
           id,
           now: clock.dbNow(),
@@ -519,17 +526,16 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     /** Makes a pending or retrying job due now. */
     retryNow: async (id: string, scope: TenantScope = {}) => {
       const tenant = tenantScope(scope);
-      return withConnection(async (c) => {
+      return withOperatorNudge(async (db, notify) => {
         // The statement returns the kind, so routing the nudge never reads the attempt ledger.
-        const { result, kind } = await rescheduleNow(c.db, {
+        const { result, kind } = await rescheduleNow(db, {
           id,
           now: clock.dbNow(),
           ...tenant,
         });
 
         if (result === 'rescheduled' && kind !== null) {
-          // This connection is idle again: it records the nudge, no second checkout.
-          await runtime.nudge([{ id, kind }], 0, { db: c.db });
+          notify([{ id, kind }]);
         }
 
         return result;
@@ -557,7 +563,7 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       const tenant = tenantScope(scope);
       const boundedIds = boundedBulkIds('replayMany', ids);
 
-      return withReplayNudge((db, onReplayed) =>
+      return withOperatorNudge((db, onReplayed) =>
         replayJobs(db, {
           ids: boundedIds,
           now: clock.dbNow(),
@@ -595,7 +601,14 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       ...runtime,
       withConnection,
       collectTransaction: collectTransaction as OutboxRuntime['collectTransaction'],
-      nudgePending,
+      async nudgeSchedules(batches, scheduleDeadline) {
+        const deadlineAt = Math.min(scheduleDeadline, clock.nowMs() + notificationBudgetMs);
+        const remaining = remainingBudget(clock, deadlineAt);
+        for (const pending of batches) {
+          if (!remaining()) break;
+          await nudgePending(pending, deadlineAt, remaining);
+        }
+      },
     },
   };
 
@@ -620,7 +633,7 @@ export type ScopedEnqueue<J extends readonly AnyJob[], R extends EnqueueResult =
   request: EnqueueRequest<T>,
 ) => Promise<R>;
 
-type Result<F extends (...args: never[]) => Promise<unknown>> = Awaited<ReturnType<F>>;
+type StoreResult<F extends (...args: never[]) => Promise<unknown>> = Awaited<ReturnType<F>>;
 
 /**
  * What `createOutbox` returns. Named, so an exported `outboxFor` compiles under `declaration`
@@ -636,9 +649,10 @@ export interface Outbox<
   /**
    * Runs `work` in `db.transaction` and nudges the jobs it created once that commits. A throw
    * rolls back and nudges nothing. Pass the top-level db, not a transaction (drizzle would open a
-   * savepoint, and the nudge would precede the outer commit). With `recordNudges`, recording the
-   * nudge checks out a connection from `connect`: if `db` holds a client from that same pool, size
-   * the pool for both, or pass a pool-backed db that releases its client when the commit returns.
+   * savepoint, and the nudge would precede the outer commit). Use a pool for overlapping calls.
+   * With `recordNudges`, a continuation on `ctx.db` uses its handler's session. Other producers
+   * need a free checkout from `connect` after commit. Notification time is capped at the lesser
+   * of 10 seconds and `operationTimeoutMs` for the whole transaction.
    */
   transaction<Tx extends SqlRunner, Result>(
     db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
@@ -650,19 +664,19 @@ export interface Outbox<
     ref: { id: string } | { dedupeKey: string; tenantKey: string | null },
     reason: string,
     scope?: TenantScope,
-  ): Promise<Result<typeof cancelJob>>;
+  ): Promise<StoreResult<typeof cancelJob>>;
   /** dead/cancelled → a fresh retry budget. */
-  replay(id: string, scope?: TenantScope): Promise<Result<typeof replayJob>>;
+  replay(id: string, scope?: TenantScope): Promise<StoreResult<typeof replayJob>>;
   /** Makes a pending or retrying job due now, and nudges it. */
-  retryNow(id: string, scope?: TenantScope): Promise<Result<typeof rescheduleNow>['result']>;
+  retryNow(id: string, scope?: TenantScope): Promise<StoreResult<typeof rescheduleNow>['result']>;
   /** One statement; accepts at most `MAX_BULK_OPERATION_IDS` entries. */
   cancelMany(
     ids: readonly string[],
     reason: string,
     scope?: TenantScope,
-  ): Promise<Result<typeof cancelJobs>>;
+  ): Promise<StoreResult<typeof cancelJobs>>;
   /** One statement; accepts at most `MAX_BULK_OPERATION_IDS` entries. */
-  replayMany(ids: readonly string[], scope?: TenantScope): Promise<Result<typeof replayJobs>>;
+  replayMany(ids: readonly string[], scope?: TenantScope): Promise<StoreResult<typeof replayJobs>>;
   /** Erasure: deletes every job of one tenant, including in-flight ones. Returns the count. */
   eraseTenant(tenantKey: string, opts?: { batch?: number }): Promise<number>;
   /** Not part of the public API. */
@@ -685,9 +699,6 @@ export type StrictOutbox<J extends readonly AnyJob[] = readonly AnyJob[]> = Outb
   AcceptedEnqueueResult
 >;
 
-/** Jobs a transaction created, by nudge delay in seconds, awaiting their post-commit nudge. */
-export type PendingNudges = Map<number, { id: string; kind: string }[]>;
-
 /** Not part of the public API: the runtime plus a bounded connection for one-off work. */
 export type OutboxRuntime = Runtime & {
   withConnection<T>(
@@ -698,8 +709,8 @@ export type OutboxRuntime = Runtime & {
   collectTransaction<Tx extends SqlRunner, R>(
     db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
     work: (tx: Tx, enqueue: ScopedEnqueue<readonly AnyJob[]>) => Promise<R>,
-  ): Promise<{ result: R; pending: PendingNudges }>;
-  nudgePending(pending: PendingNudges, deadlineAt?: number): Promise<void>;
+  ): Promise<Collected<R>>;
+  nudgeSchedules(batches: PendingNudges[], deadlineAt: number): Promise<void>;
 };
 
 const isQueueSender = (value: unknown): value is QueueSender =>

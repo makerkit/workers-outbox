@@ -31,6 +31,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm check:readme
       - run: pnpm build
+      - name: Check packed consumer types with minimum and development Drizzle
+        run: pnpm check:package
       # The published shape: every entry point must load from dist/.
       - name: Import every built entry point
         run: |

@@ -154,6 +154,19 @@ describe('decideTransition', () => {
     });
   });
 
+  it('honours a literal __proto__ provider code in retry rules', () => {
+    const rules = resolveRetryPolicy({
+      perCode: { ['__proto__']: { streak: 1, onExhaustion: 'cancel' } },
+    });
+    const transition = decideTransition({
+      outcome: retry({ code: '__proto__' }),
+      job: job(),
+      policy: rules,
+      timing,
+    });
+    expect(transition).toMatchObject({ to: 'cancelled', reason: 'exhausted', code: '__proto__' });
+  });
+
   describe('code streaks', () => {
     // port: submission-job.repository.db:703
     it('counts the first failure of a code as a streak of 1', () => {

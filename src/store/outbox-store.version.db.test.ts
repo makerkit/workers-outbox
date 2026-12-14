@@ -90,6 +90,6 @@ describe.each(testDrivers())('deploy-version gating on $name', ({ create }) => {
         now: T0,
         version: { mineMs: V1, gateMs: GATE_MS },
       }),
-    ).toEqual([{ id: job.id, result: 'newer_version' }]);
+    ).toEqual([{ id: job.id, result: 'newer_version', gateRemainingMs: GATE_MS }]);
   });
 });

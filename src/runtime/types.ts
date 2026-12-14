@@ -30,7 +30,7 @@ export interface QueueSender {
 
 /** Job ids or a lane, never payloads. */
 export type OutboxMessage =
-  | { v: 1; type: 'nudge'; ids: string[] }
+  | { v: 1; type: 'nudge'; ids: string[]; versionRedirect?: number }
   | { v: 1; type: 'drain'; lane: string };
 
 export interface Clock {

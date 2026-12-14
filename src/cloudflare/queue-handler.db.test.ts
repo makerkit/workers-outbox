@@ -4,6 +4,7 @@ import { z } from 'zod';
 
 import { defineJob } from '../core/define-job';
 import { fail, ok, retry, type HandlerOutcome } from '../core/outcome';
+import { acquireConnection } from '../runtime/connection';
 import { createOutbox, RUNTIME } from '../runtime/create-outbox';
 import {
   runawayCrash,
@@ -98,6 +99,59 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
   }
 
   describe('nudges', () => {
+    it('validates deadlines before accepting a batch', () => {
+      const t = setup();
+      for (const deadlineMs of [Number.NaN, Infinity, 0, -1, 635_000.5, 840_001]) {
+        for (const field of ['drainBudget', 'nudgeBudget']) {
+          expect(() =>
+            createQueueHandler(() => t.outbox, { [field]: { maxJobs: 1, deadlineMs } }),
+          ).toThrow(`${field}.deadlineMs`);
+        }
+      }
+    });
+
+    it('does not start any checkout with an expired deadline', async () => {
+      const connector = laneConnector(driver);
+      const clock = testClock();
+      await expect(acquireConnection(connector.connect, clock, clock.nowMs())).rejects.toThrow(
+        /deadline/,
+      );
+      expect(connector.opened).toEqual([]);
+    });
+
+    it('retries untouched messages after expiry without opening more sessions', async () => {
+      const clock = testClock();
+      const faults = new SqlFaults();
+      const connector = laneConnector(driver, faults);
+      const job = defineJob({
+        kind: 'billing',
+        payload: z.number(),
+        timeoutMs: 1_000,
+        handle: async () => ok(),
+      });
+      const outbox = createOutbox({ jobs: [job], connect: connector.connect, clock });
+      faults.failNext(/req AS/, () => {
+        clock.advance(840_000);
+        return pgFault('08006');
+      });
+      const messages = Array.from({ length: 99 }, (_, i) =>
+        message(
+          i % 2 === 0
+            ? { v: 1, type: 'nudge', ids: [nudgeId(i)] }
+            : { v: 1, type: 'drain', lane: 'default' },
+        ),
+      );
+      const malformed = message(null);
+      await createQueueHandler(() => outbox)(
+        { queue: 'outbox', messages: [...messages, malformed] },
+        {},
+        {},
+      );
+      expect(connector.opened).toHaveLength(1);
+      expect(messages.every((m) => m.state.acked === 0 && m.state.retried.length === 1)).toBe(true);
+      expect(malformed.state).toEqual({ acked: 1, retried: [] });
+    });
+
     // port: submission-outbox-queue.server:14
     // port: submission-outbox-queue.server:394
     it('acks every nudge whether it ran a job or missed, and reports misses', async () => {
@@ -508,6 +562,17 @@ describe.each(testDrivers())('queue handler on $name', ({ create }) => {
       const decoded = decodeMessage({ v: 1, type: 'nudge', ids });
       ids[0] = nudgeId(2);
       expect(decoded).toEqual({ ok: true, message: { v: 1, type: 'nudge', ids: [nudgeId(1)] } });
+    });
+
+    it('rejects malformed deployment redirect counters', () => {
+      for (const versionRedirect of [-1, 1.5, '10', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+        expect(
+          decodeMessage({ v: 1, type: 'nudge', ids: [nudgeId()], versionRedirect }),
+        ).toMatchObject({
+          ok: false,
+          reason: 'malformed',
+        });
+      }
     });
 
     it('keeps diagnostic samples bounded without serializing unrelated fields', () => {

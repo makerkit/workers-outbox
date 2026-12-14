@@ -1,8 +1,9 @@
 import { sql } from 'drizzle-orm';
 
-import type { OutcomeTally } from '../runtime/runtime';
+import type { OutcomeTally, Runtime } from '../runtime/runtime';
 import type { TestClock } from './test-clock';
 
+import { MAX_LEASE_MS } from '../core/define-job';
 import { queryRows, type SqlRunner } from '../drizzle/catalog';
 import { RUNTIME, type Outbox } from '../runtime/create-outbox';
 
@@ -33,7 +34,7 @@ const TALLY_KEYS = [
 ] as const satisfies readonly (keyof OutcomeTally)[];
 
 // Generous: a test drain is bounded by the jobs it finds, not by time.
-const BUDGET = { maxJobs: 10_000, deadlineMs: 600_000 };
+const BUDGET = { maxJobs: 10_000, deadlineMs: MAX_LEASE_MS + 60_000 };
 
 /** Runs every job this outbox can run, then returns the totals. */
 export async function runUntilIdle(
@@ -84,9 +85,9 @@ export async function runUntilIdle(
       continue;
     }
 
-    const next = await nextWakeAt(db);
+    const next = await nextWakeAt(db, runtime);
 
-    // Nothing left, or due already but not ours to run (another kind, a newer deploy's job).
+    // Nothing left, or a due row another session is holding.
     if (next === null || next <= clock.nowMs()) {
       return totals;
     }
@@ -95,14 +96,24 @@ export async function runUntilIdle(
   }
 }
 
-async function nextWakeAt(db: SqlRunner): Promise<number | null> {
+async function nextWakeAt(db: SqlRunner, { registeredKinds, version }: Runtime) {
+  const kinds = sql.join(
+    registeredKinds.map((kind) => sql`${kind}`),
+    sql`, `,
+  );
+  const gate = version
+    ? sql`CASE WHEN min_version_ms > ${version.mineMs}
+             THEN created_at + ${Math.round(version.gateMs)}::bigint * interval '1 millisecond' END`
+    : sql`NULL`;
+  // As in claim/recovery, both the job's own timer and any version gate must have elapsed.
   const [row] = await queryRows<{ at: string | Date | null }>(
     db,
-    sql`SELECT LEAST(
-          (SELECT min(COALESCE(next_attempt_at, available_at)) FROM "outbox"."job"
-            WHERE status IN ('pending', 'retrying')),
-          (SELECT min(leased_until) FROM "outbox"."job" WHERE status = 'processing')
-        ) AS at, now() AS read_at`,
+    sql`SELECT min(GREATEST(${gate}, CASE
+            WHEN status = 'processing' THEN leased_until + interval '1 millisecond'
+            ELSE COALESCE(next_attempt_at, available_at)
+          END)) AS at, now() AS read_at
+        FROM "outbox"."job"
+        WHERE status IN ('pending', 'retrying', 'processing') AND kind IN (${kinds})`,
   );
 
   return row?.at == null ? null : new Date(row.at).getTime();

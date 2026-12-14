@@ -17,6 +17,7 @@ export type OutboxEvent =
       code: string | null;
       codeStreak: number;
       attemptsUsed: number;
+      /** Current attempt ceiling, including any wider per-code or sticky allowance. */
       maxAttempts: number;
       delayMs: number | null;
       recovered: boolean;
@@ -127,6 +128,8 @@ export type OutboxEvent =
       type: 'sweep_finished';
       cron: string | null;
       recovered: number;
+      recoveryReachedDeadline: boolean;
+      recoveryReachedLimit: boolean;
       report: import('./runtime').RunReport;
       deleted: number;
       continued: boolean;
@@ -148,7 +151,11 @@ export function createEmitter(sink: EventSink | undefined) {
     }
 
     try {
-      sink(event);
+      // A void callback can be async. Observe rejection without delaying the caller.
+      const result: unknown = sink(event);
+      if (result !== undefined) {
+        void Promise.resolve(result).catch(() => undefined);
+      }
     } catch {
       // A throwing sink must never break job processing.
     }

@@ -82,6 +82,41 @@ describe.each(testDrivers())('operator store functions on $name', ({ create }) =
     expect(await getJob(driver.db, { id: 'not-a-uuid' })).toBeNull();
   });
 
+  it('reads the job and ledger together when settlement follows the header read', async () => {
+    const { id } = await insertJob(driver.db, newJob(), T0);
+    const leaseToken = uuidv7();
+    await claimDue(driver.db, { kinds: [EMAIL], limit: 1, trigger: 'sweep', leaseToken, now: T0 });
+    let settled = false;
+    const before = await getJob(
+      {
+        async execute(statement) {
+          const result = await driver.db.execute(statement);
+          if (!settled) {
+            settled = true;
+            await settleJob(driver.db, {
+              jobId: id,
+              leaseToken,
+              now: T0,
+              transition: { to: 'succeeded', attemptOutcome: 'succeeded' },
+            });
+          }
+          return result;
+        },
+      },
+      { id },
+    );
+    expect(before).toMatchObject({
+      status: 'processing',
+      finishedAttempts: 0,
+      attempts: [{ attemptNo: 1, outcome: null, finishedAt: null }],
+    });
+    expect(await getJob(driver.db, { id })).toMatchObject({
+      status: 'succeeded',
+      finishedAttempts: 1,
+      attempts: [{ attemptNo: 1, outcome: 'succeeded', finishedAt: T0 }],
+    });
+  });
+
   it('findJobsByCorrelationId lists every job of one request, newest first', async () => {
     const a = newJob({ correlationId: 'req-1' });
     const b = newJob({ correlationId: 'req-1' });

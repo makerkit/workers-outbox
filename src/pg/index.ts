@@ -50,6 +50,11 @@ export function createPgConnector(
       await client.connect();
     } catch (error) {
       await client.end().catch(() => undefined);
+      // pg.Client's connection timer has no code. Normalize at checkout only,
+      // so a handler throwing this message cannot trigger a database retry.
+      if (error instanceof Error && error.message === 'timeout expired') {
+        throw Object.assign(new Error(error.message, { cause: error }), { code: 'ETIMEDOUT' });
+      }
       throw error;
     }
 

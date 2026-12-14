@@ -6,10 +6,15 @@ import type { SqlRunner } from '../drizzle/catalog';
 import type { Emit, OutboxEvent } from './events';
 
 import { DEFAULT_BACKLOG_AGED_MS, evaluateBacklog, type BacklogThresholds } from '../core/backlog';
-import { LEASE_MARGIN_MS } from '../core/define-job';
+import { defaultClassify, LEASE_MARGIN_MS } from '../core/define-job';
 import { errorMessage } from '../core/error-message';
 import { HOOK_FAILED_CODE, retry, type SettleOutcome } from '../core/outcome';
-import { decideTransition, type JobBudgetState, type Transition } from '../core/transition';
+import {
+  attemptCeiling,
+  decideTransition,
+  type JobBudgetState,
+  type Transition,
+} from '../core/transition';
 import {
   claimByIds,
   claimDue,
@@ -19,6 +24,7 @@ import {
   isLeaseHeld,
   listDueJobIds,
   listExpiredLeases,
+  markRecoveryAttempt,
   readAttemptOutcome,
   setSettlementTimeouts,
   recordNudgeResult,
@@ -33,9 +39,15 @@ import {
   destroyConnection,
   discardConnection,
 } from './connection';
-import { isConnectionError, isTimeoutError, isTransientDbError, sqlstateOf } from './db-errors';
-import { unwrap, untilDeadline } from './deadline';
-import { classifySafely, executeHandler } from './execute-handler';
+import {
+  isClientReadTimeout,
+  isConnectionError,
+  isTimeoutError,
+  isTransientDbError,
+  sqlstateOf,
+} from './db-errors';
+import { DeadlineExceededError, remainingBudget, unwrap, untilDeadline } from './deadline';
+import { classifySafely, executeHandler, type HandlerSession } from './execute-handler';
 import { sanitizeErrorMessage, type MessageRedactor } from './sanitize-message';
 import { serializeError } from './serialize-error';
 import {
@@ -188,6 +200,8 @@ class LeaseLostRollback extends Error {}
 interface Settlement {
   /** `clock.nowMs()` value after which nothing more is attempted. */
   readonly deadlineAt: number;
+  /** Shared by the write, reconnects and any fallback transition. */
+  retries: number;
   /** Set by the watchdog: the work may still unwind, but must not act or report. */
   abandoned: boolean;
 }
@@ -201,8 +215,10 @@ interface Lane {
   readonly broken: boolean;
   /** Before each claim: reconnects a lane whose reconnect failed or whose session died; false once retired. */
   ready(deadlineAt: number): Promise<boolean>;
+  /** Drop a suspect session immediately, even if there is no time left to retry. */
+  discard(): Promise<void>;
   /** Destroys the session, then acquires a replacement. */
-  replace(): Promise<void>;
+  replace(deadlineAt: number): Promise<void>;
   /** Destroys the session; the lane claims nothing more this invocation. */
   retire(): Promise<void>;
   /** `work` on this lane's session, bounded: past the deadline the lane retires and this throws. */
@@ -210,17 +226,23 @@ interface Lane {
   close(): Promise<void>;
 }
 
-type PersistResult = 'applied' | 'lease_lost' | 'hook_failed' | 'settle_failed' | 'commit_failed';
+type PersistResult = 'applied' | 'lease_lost' | 'hook_failed' | 'settle_failed' | CommitError;
 
 interface NudgeVia {
-  /** An idle connection the caller holds and bounds itself (an operator action). */
-  db?: SqlRunner;
   /** The idle lane that just settled: bookkeeping runs on it, bounded, and retires it on expiry. */
   lane?: Lane;
   /** The deadline this nudge (its send and bookkeeping) must not outlive. */
   deadlineAt?: number;
-  /** Stamp even with `recordNudges` off: the handoff cooldown reads `nudge_sent_at`. */
-  record?: boolean;
+  /** Shared across every producer group, lane, chunk and optional stamp. */
+  remaining?: () => number;
+  /** A continuation's revocable handle, still owned by the timed handler. */
+  handler?: HandlerSession;
+  /** Deferred producer nudges must account for time spent on earlier sends. */
+  wakeAt?: number;
+  /** Keep the handoff cooldown current even with recordNudges off, only for this route's kinds. */
+  recordKinds?: readonly string[];
+  /** Count only redirects to another deployment, independent of delivery attempts. */
+  versionRedirect?: number;
 }
 
 // Never settle past the lease: recovery may take the job over from then on.
@@ -229,13 +251,13 @@ const SETTLE_SAFETY_MS = 2_000;
 // The watchdog fires just after the native timeouts should have.
 const WATCHDOG_SLACK_MS = 1_000;
 
-const QUEUE_SEND_TIMEOUT_MS = 10_000;
+export const QUEUE_SEND_TIMEOUT_MS = 10_000;
 
 // Settling a claim_late attempt: brief, fenced, and independent of the spent lease.
 const CLAIM_LATE_SETTLE_MS = 5_000;
 
 /** A claimed job starts only if this much lease and deadline remain after its timeout and grace. */
-const MIN_SETTLE_WINDOW_MS = 10_000;
+export const MIN_SETTLE_WINDOW_MS = 10_000;
 
 /** For a phase called without an invocation deadline (direct runtime use, operator paths). */
 export const DEFAULT_PHASE_DEADLINE_MS = 60_000;
@@ -249,6 +271,10 @@ export interface Scope {
 }
 
 const RENUDGE_DELAY_SECONDS = 5;
+const MAX_VERSION_REDIRECT_SECONDS = 15 * 60;
+const MAX_VERSION_REDIRECT_EXPONENT = Math.ceil(
+  Math.log2(MAX_VERSION_REDIRECT_SECONDS / RENUDGE_DELAY_SECONDS),
+);
 
 // One platform invocation window: a handed-off nudge has run, or been re-sent, by then. Within
 // it the cron does not hand the same job off again, so a backlog cannot pile up duplicates.
@@ -265,18 +291,22 @@ export function createRuntime(config: RuntimeConfig) {
   const phaseDeadline = (options: { deadlineAt?: number | undefined }) =>
     options.deadlineAt ?? clock.nowMs() + DEFAULT_PHASE_DEADLINE_MS;
 
-  const registeredKinds = registry.claimable().map((k) => k.kind);
-  const hasCronOnlyLanes = registry.lanes().some((lane) => !queueFor(lane));
+  const claimableKinds = registry.claimable();
+  const registeredKinds = claimableKinds.map((k) => k.kind);
+  const cronOnlyKinds = claimableKinds.filter(({ kind }) => !queueFor(registry.laneOf(kind)!));
+  const cronOnly = new Set(cronOnlyKinds.map((k) => k.kind));
 
-  const kindFilter = (remainingMs: number, scope: Scope = {}): KindFilter[] => {
-    const lane = scope.lane === undefined ? {} : { lane: scope.lane };
-    const inScope = (kind: string) => scope.kinds === undefined || scope.kinds.includes(kind);
-    const fitting = new Set(registry.claimable(remainingMs, lane).map((k) => k.kind));
-
-    return registry
-      .claimable(Number.POSITIVE_INFINITY, lane)
-      .filter((k) => inScope(k.kind))
-      .map((k) => ({ ...k, fits: fitting.has(k.kind) }));
+  const kindFilter = (remainingMs: number, scope: Scope, sweepMs = 0): KindFilter[] => {
+    // As for a targeted nudge, checkout may use spare settlement margin. Only extend
+    // cron-only claims that fit the configured sweep. runClaimed checks again after SQL.
+    const cronWindow = Math.min(sweepMs, remainingMs + LEASE_MARGIN_MS - MIN_SETTLE_WINDOW_MS);
+    return claimableKinds
+      .filter((k) => scope.lane === undefined || registry.laneOf(k.kind) === scope.lane)
+      .filter((k) => scope.kinds === undefined || scope.kinds.includes(k.kind))
+      .map((k) => ({
+        ...k,
+        fits: k.leaseMs <= remainingMs || (k.leaseMs <= cronWindow && cronOnly.has(k.kind)),
+      }));
   };
 
   async function withLanes<T>(
@@ -334,6 +364,7 @@ export function createRuntime(config: RuntimeConfig) {
    * returned to a pool — *before* its replacement is acquired, so a one-client pool still works.
    */
   async function openLane(deadlineAt: number): Promise<Lane> {
+    const remaining = remainingBudget(clock, deadlineAt);
     let connection: LaneConnection | null = await acquire(deadlineAt);
     let generation = 0;
     let retired = false;
@@ -344,7 +375,7 @@ export function createRuntime(config: RuntimeConfig) {
       const mine = ++generation;
 
       if (stale) {
-        await destroyConnection(stale);
+        await destroyConnection(stale, remaining());
       }
       return mine;
     };
@@ -389,20 +420,14 @@ export function createRuntime(config: RuntimeConfig) {
           return false;
         }
       },
-      replace: async () => {
+      discard: async () => {
+        await discard();
+      },
+      replace: async (readyBy) => {
         const mine = await discard();
         // A timed-out clock check may still be unwinding while settlement takes the lane.
         if (retired || generation !== mine) throw new Error('runtime: lane replacement superseded');
-        const fresh = await config.connect();
-
-        // Retired (or replaced) while this connect was in flight: the late session is not ours.
-        if (retired || generation !== mine) {
-          discardConnection(fresh);
-
-          throw new Error('runtime: lane was retired while reconnecting');
-        }
-
-        connection = fresh;
+        connection = await acquire(readyBy, () => !retired && generation === mine);
       },
       retire: async () => {
         retired = true;
@@ -424,7 +449,7 @@ export function createRuntime(config: RuntimeConfig) {
         connection = null;
 
         if (open) {
-          await closeConnection(open);
+          await closeConnection(open, undefined, remaining());
         }
       },
     };
@@ -443,7 +468,7 @@ export function createRuntime(config: RuntimeConfig) {
       invocationDeadlineAt ?? Infinity,
     );
 
-    return { deadlineAt, abandoned: false };
+    return { deadlineAt, retries: 0, abandoned: false };
   }
 
   const remainingOf = (settlement: Settlement) =>
@@ -489,7 +514,7 @@ export function createRuntime(config: RuntimeConfig) {
         { type: 'claim_late' },
         report,
         { thrown: false, recovered: false, trigger },
-        { deadlineAt: clock.nowMs() + CLAIM_LATE_SETTLE_MS, abandoned: false },
+        { deadlineAt: clock.nowMs() + CLAIM_LATE_SETTLE_MS, retries: 0, abandoned: false },
       );
 
       return;
@@ -500,15 +525,18 @@ export function createRuntime(config: RuntimeConfig) {
       job,
       claimed,
       db: handlerDb,
+      discardDb: () => {
+        if (lane.usable && lane.db === handlerDb) void lane.discard();
+      },
       replaceDb: async () => {
-        await lane.replace();
+        await lane.replace(Math.min(leaseEndsAtMs, deadlineAt));
         return lane.db;
       },
       deps: config.deps,
       clock,
     });
 
-    if (execution.thrown !== undefined) {
+    if ('thrown' in execution) {
       emit({
         type: 'handler_threw',
         jobId: claimed.id,
@@ -534,14 +562,12 @@ export function createRuntime(config: RuntimeConfig) {
       claimed,
       execution.outcome,
       report,
-      { thrown: execution.thrown !== undefined, recovered: false, trigger },
+      { thrown: 'thrown' in execution, recovered: false, trigger },
       startSettlement(leaseEndsAtMs, deadlineAt),
-      // The runaway's reconnect is part of the settlement, so the watchdog bounds it too.
+      // Socket errors can come from the handler's provider. Trust the connector's health
+      // check, except for an abandoned handler or a driver read timeout on this session.
       execution.runaway ||
-        !lane.usable ||
-        (lane.db === handlerDb && isConnectionError(execution.thrown))
-        ? () => lane.replace()
-        : undefined,
+        (lane.usable && lane.db === handlerDb && isClientReadTimeout(execution.thrown)),
     );
   }
 
@@ -559,11 +585,11 @@ export function createRuntime(config: RuntimeConfig) {
     report: RunReport,
     context: SettleContext,
     settlement: Settlement,
-    before?: () => Promise<void>,
+    discardSession = false,
   ) {
     const work = (async () => {
-      if (before) {
-        await before();
+      if (discardSession) {
+        await lane.discard();
       }
 
       return persistOutcome(lane, job, claimed, outcome, context, settlement);
@@ -632,51 +658,48 @@ export function createRuntime(config: RuntimeConfig) {
           timing: { graceMs: job.graceMs },
         }),
       );
-    const transition = decide(outcome);
-
-    const commit = outcome.type === 'ok' ? outcome.commit : undefined;
-    let commitError: unknown;
-    const applied = await persist(lane, claimed, transition, settlement, {
-      hooked: true,
-      requireExpiredLease: context.recovered,
-      ...(commit ? { commit, onCommitError: (error: unknown) => (commitError = error) } : {}),
-    });
-
-    if (applied === 'commit_failed') {
-      // The commit is handler code: its error is classified like a handler throw.
-      emitWhileLive(settlement, {
-        type: 'handler_threw',
-        jobId: claimed.id,
-        kind: claimed.kind,
-        attemptNo: claimed.attemptNo,
-        error: serializeError(commitError),
-      });
-
-      return persistOutcome(
-        lane,
-        job,
-        claimed,
-        classifySafely(job, commitError),
-        {
-          ...context,
-          thrown: true,
-        },
-        settlement,
-      );
-    }
-
-    if (applied === 'hook_failed') {
-      // The fallback settles without the hook, so a hook that always throws ends dead, not looping.
-      const fallback = decide(retry({ code: HOOK_FAILED_CODE }));
-      const result = await persist(lane, claimed, fallback, settlement, {
-        hooked: false,
+    let current = outcome;
+    let classified = context.thrown;
+    for (;;) {
+      const transition = decide(current);
+      const commit = current.type === 'ok' ? current.commit : undefined;
+      const result = await persist(lane, claimed, transition, settlement, {
+        hooked: true,
         requireExpiredLease: context.recovered,
+        ...(commit ? { commit } : {}),
       });
 
-      return { transition: fallback, result, context: { ...context, thrown: true } };
-    }
+      if (result instanceof CommitError) {
+        emitWhileLive(settlement, {
+          type: 'handler_threw',
+          jobId: claimed.id,
+          kind: claimed.kind,
+          attemptNo: claimed.attemptNo,
+          error: serializeError(result.original),
+        });
+        // A classifier may supply one compensating commit. If that one fails, still
+        // honour a plain outcome, but never enter a chain of replacement callbacks.
+        current = classifySafely(job, result.original);
+        if (classified && current.type === 'ok' && current.commit) {
+          current = defaultClassify(result.original);
+        }
+        classified = true;
+        continue;
+      }
 
-    return { transition, result: applied, context };
+      if (result === 'hook_failed') {
+        // The fallback spends an attempt without calling a failing hook again.
+        const fallback = decide(retry({ code: HOOK_FAILED_CODE }));
+        const applied = await persist(lane, claimed, fallback, settlement, {
+          hooked: false,
+          requireExpiredLease: context.recovered,
+        });
+
+        return { transition: fallback, result: applied, context: { ...context, thrown: true } };
+      }
+
+      return { transition, result, context: { ...context, thrown: classified } };
+    }
   }
 
   function emitWhileLive(settlement: Settlement, event: OutboxEvent) {
@@ -703,7 +726,6 @@ export function createRuntime(config: RuntimeConfig) {
       hooked: boolean;
       requireExpiredLease: boolean;
       commit?: (tx: OutboxDb) => Promise<void>;
-      onCommitError?: (error: unknown) => void;
     },
   ): Promise<PersistResult> {
     const hook = options.hooked ? config.onTransition : undefined;
@@ -740,91 +762,105 @@ export function createRuntime(config: RuntimeConfig) {
       return result;
     };
 
-    for (let attempt = 0; ; attempt++) {
-      const remaining = remainingOf(settlement);
-
-      if (remaining <= 0) {
+    for (;;) {
+      if (remainingOf(settlement) <= 0) {
         return deadlineFailure();
       }
 
       try {
-        // The session died while the handler ran (nothing was sent on it): settle on a fresh one.
-        if (lane.broken) {
-          await lane.replace();
+        // A replacement checkout can itself fail during a failover. Keep it inside
+        // this retry loop and subtract its time before setting the native timeouts.
+        if (!lane.usable || lane.broken) {
+          await lane.replace(settlement.deadlineAt);
         }
+        const remaining = remainingOf(settlement);
+        if (remaining <= 0) return deadlineFailure();
 
+        // When there is time for backoff and another try, a single lock wait must
+        // not run into the transaction timeout and kill the entire session.
+        const nextDelay = config.settleRetry.delaysMs[settlement.retries] ?? 8_000;
+        const canRetry =
+          settlement.retries < config.settleRetry.attempts && remaining > 3 * nextDelay;
+        const lockBudget = canRetry ? remaining / 2 : remaining;
         // Every settlement is one transaction under native timeouts derived from what is left of
         // the shared deadline: a stuck lock, statement or idle callback can't outlive it.
-        const result = await lane.db.transaction(async (tx) => {
-          await setSettlementTimeouts(tx, {
-            transactionMs: remaining,
-            statementMs: remaining,
-            lockMs: Math.min(config.settleRetry.lockTimeoutMs, remaining),
+        const result = await lane.db
+          .transaction(async (tx) => {
+            await setSettlementTimeouts(tx, {
+              transactionMs: remaining,
+              statementMs: remaining,
+              lockMs: Math.min(config.settleRetry.lockTimeoutMs, lockBudget),
+            });
+
+            // App rows (hook) before the job row (settle), the order business transactions take:
+            // settling first deadlocks with an enqueue whose ON CONFLICT waits on the job-row write.
+            if (fenced && !(await isLeaseHeld(tx, settleInput))) {
+              return 'lease_lost' as const;
+            }
+
+            if (commit) {
+              try {
+                await commit(tx);
+              } catch (error) {
+                throw new CommitError(error);
+              }
+            }
+
+            if (hook) {
+              try {
+                await hook(tx, { job: claimed, transition });
+              } catch (error) {
+                throw new HookError(error);
+              }
+            }
+
+            const settled = await settleJob(tx, settleInput);
+
+            if (settled === 'lease_lost' && fenced) {
+              // Lost between the check and the write: roll the hook's writes back too.
+              throw new LeaseLostRollback();
+            }
+
+            return settled;
+          })
+          .catch((error: unknown) => {
+            if (error instanceof LeaseLostRollback) return 'lease_lost' as const;
+            throw error;
           });
-
-          // App rows (hook) before the job row (settle), the order business transactions take:
-          // settling first deadlocks with an enqueue whose ON CONFLICT waits on the job-row write.
-          if (fenced && !(await isLeaseHeld(tx, settleInput))) {
-            return 'lease_lost' as const;
-          }
-
-          if (commit) {
-            try {
-              await commit(tx);
-            } catch (error) {
-              throw new CommitError(error);
-            }
-          }
-
-          if (hook) {
-            try {
-              await hook(tx, { job: claimed, transition });
-            } catch (error) {
-              throw new HookError(error);
-            }
-          }
-
-          const settled = await settleJob(tx, settleInput);
-
-          if (settled === 'lease_lost' && fenced) {
-            // Lost between the check and the write: roll the hook's writes back too.
-            throw new LeaseLostRollback();
-          }
-
-          return settled;
-        });
 
         return await resolve(result);
       } catch (error) {
-        if (error instanceof LeaseLostRollback) {
-          return resolve('lease_lost');
-        }
+        if (settlement.abandoned) return 'settle_failed';
+        if (!lane.usable && error instanceof DeadlineExceededError) return deadlineFailure();
 
         const fault =
           error instanceof HookError || error instanceof CommitError ? error.original : error;
         const transient = isTransientDbError(fault);
+        const disconnected = isConnectionError(fault);
 
-        if (transient && attempt < config.settleRetry.attempts) {
-          if (isConnectionError(fault) || isTimeoutError(fault)) {
+        if (transient && settlement.retries < config.settleRetry.attempts) {
+          if (
+            lane.usable &&
+            (disconnected || isTimeoutError(fault) || sqlstateOf(fault) === '40003')
+          ) {
             ambiguous = true;
           }
 
-          if (isConnectionError(fault)) {
-            await lane.replace();
+          if (disconnected && lane.usable) {
+            await lane.discard();
           }
 
-          if (settlement.abandoned) {
-            return 'settle_failed';
-          }
+          if (remainingOf(settlement) <= 0) return deadlineFailure();
 
+          const base = config.settleRetry.delaysMs[settlement.retries] ?? 8_000;
+          settlement.retries++;
           emit({
             type: 'settle_retried',
             jobId: claimed.id,
             kind: claimed.kind,
             dbCode: sqlstateOf(fault),
-            retry: attempt + 1,
+            retry: settlement.retries,
           });
-          const base = config.settleRetry.delaysMs[attempt] ?? 8_000;
           // Up to +25% jitter so lanes that failed together don't retry together, never past the deadline.
           const delay = Math.round(base * (1 + Math.random() * 0.25));
           await clock.sleep(Math.max(0, Math.min(delay, remainingOf(settlement))));
@@ -833,7 +869,7 @@ export function createRuntime(config: RuntimeConfig) {
 
         // No retry left: a connection fault still invalidates the session. In particular a
         // client read timeout does not prove that Drizzle's ROLLBACK reached PostgreSQL.
-        if (isConnectionError(fault)) {
+        if (disconnected) {
           await lane.retire();
           emitWhileLive(settlement, {
             type: 'settle_failed',
@@ -845,10 +881,11 @@ export function createRuntime(config: RuntimeConfig) {
           return 'settle_failed';
         }
 
-        if (error instanceof CommitError) {
-          options.onCommitError?.(fault);
+        // Permanent checkout errors belong to the caller's infrastructure reporting.
+        if (!lane.usable && !transient) throw error;
 
-          return 'commit_failed';
+        if (error instanceof CommitError) {
+          return error;
         }
 
         if (error instanceof HookError) {
@@ -876,6 +913,11 @@ export function createRuntime(config: RuntimeConfig) {
     }
   }
 
+  function recordLostLease(report: RunReport, job: Pick<ClaimedJob, 'id' | 'kind' | 'attemptNo'>) {
+    tally(report, job.kind, 'leaseLost');
+    emit({ type: 'lease_lost', jobId: job.id, kind: job.kind, attemptNo: job.attemptNo });
+  }
+
   async function afterSettle(
     job: AnyJob,
     claimed: ClaimedJob,
@@ -886,22 +928,14 @@ export function createRuntime(config: RuntimeConfig) {
     lane: Lane,
     settlement: Settlement,
   ) {
-    // commit_failed can't reach here: persistOutcome resolves it by classifying the error.
-    if (result === 'settle_failed' || result === 'hook_failed' || result === 'commit_failed') {
+    if (result === 'settle_failed' || result === 'hook_failed' || result instanceof CommitError) {
       tally(report, claimed.kind, 'settleFailed');
 
       return;
     }
 
     if (result === 'lease_lost') {
-      tally(report, claimed.kind, 'leaseLost');
-      emit({
-        type: 'lease_lost',
-        jobId: claimed.id,
-        kind: claimed.kind,
-        attemptNo: claimed.attemptNo,
-      });
-
+      recordLostLease(report, claimed);
       return;
     }
 
@@ -963,7 +997,13 @@ export function createRuntime(config: RuntimeConfig) {
       code: failing ? transition.code : null,
       codeStreak: failing ? transition.codeStreak : 0,
       attemptsUsed: claimed.spentAttempts + charged,
-      maxAttempts: job.retry.maxAttempts,
+      maxAttempts: attemptCeiling(
+        job.retry,
+        transition.attemptOutcome === 'retry' || transition.attemptOutcome === 'timeout'
+          ? transition.code
+          : null,
+        (failing ? transition.stickyCode : undefined) ?? claimed.stickyCode ?? null,
+      ),
       delayMs: transition.to === 'retrying' ? transition.delayMs : null,
       recovered: context.recovered,
       trigger: context.trigger,
@@ -993,6 +1033,7 @@ export function createRuntime(config: RuntimeConfig) {
     if (invalidCount > 0) emit({ type: 'nudge_invalid_ids', count: invalidCount });
 
     for (const [lane, ids] of byLane) {
+      if (via.remaining?.() === 0) break;
       await nudgeLane(lane, ids, delaySeconds, via);
     }
   }
@@ -1008,7 +1049,7 @@ export function createRuntime(config: RuntimeConfig) {
     }
 
     // A non-finite delay sends now rather than dropping the nudge (an early nudge is a harmless miss).
-    const delay = Number.isFinite(delaySeconds)
+    const requestedDelay = Number.isFinite(delaySeconds)
       ? Math.min(MAX_QUEUE_DELAY_SECONDS, Math.max(0, Math.ceil(delaySeconds)))
       : 0;
     const queue = queueFor(lane);
@@ -1021,24 +1062,32 @@ export function createRuntime(config: RuntimeConfig) {
     }
 
     for (let i = 0; i < ids.length; i += MAX_IDS_PER_NUDGE) {
+      if (via.remaining?.() === 0) break;
       const chunk = ids.slice(i, i + MAX_IDS_PER_NUDGE);
       const message: OutboxMessage = { v: 1, type: 'nudge', ids: chunk };
+      if (via.versionRedirect) message.versionRedirect = via.versionRedirect;
 
       try {
         // A queue send is not SQL: no database timeout bounds it, so the runtime does.
-        const limitMs =
-          via.deadlineAt === undefined
-            ? QUEUE_SEND_TIMEOUT_MS
-            : Math.min(QUEUE_SEND_TIMEOUT_MS, via.deadlineAt - clock.nowMs());
-
+        const now = clock.nowMs();
+        const delay =
+          via.wakeAt === undefined
+            ? requestedDelay
+            : Math.min(requestedDelay, Math.max(0, Math.ceil((via.wakeAt - now) / 1000)));
+        const sendDeadlineAt = Math.min(
+          via.deadlineAt ?? Infinity,
+          now + QUEUE_SEND_TIMEOUT_MS,
+          now + (via.remaining?.() ?? Infinity),
+        );
+        const limitMs = sendDeadlineAt - now;
         if (limitMs <= 0) {
-          throw new Error('settlement deadline exceeded before the nudge was sent');
+          throw new DeadlineExceededError('queue send');
         }
 
         const sent = await untilDeadline(
           clock,
           queue.send(message, delay > 0 ? { delaySeconds: delay } : undefined),
-          clock.nowMs() + limitMs,
+          sendDeadlineAt,
         );
 
         if (!sent.done) {
@@ -1052,37 +1101,46 @@ export function createRuntime(config: RuntimeConfig) {
         emit({ type: 'nudge_sent', ids: chunk, lane, delaySeconds: delay });
         await stampNudges(chunk, null, via);
       } catch (error) {
-        emit({ type: 'nudge_failed', ids: chunk, lane, error: serializeError(error) });
-        await stampNudges(chunk, errorMessage(error), via);
+        const serialized = serializeError(error);
+        emit({ type: 'nudge_failed', ids: chunk, lane, error: serialized });
+        await stampNudges(chunk, serialized.message, via);
       }
     }
   }
 
-  /** On `db` when the caller holds an idle connection: a second checkout can deadlock a full pool. */
+  /** Reuse a settling lane. Operator actions have already released their connection. */
   async function stampNudges(ids: readonly string[], error: string | null, via: NudgeVia = {}) {
     if (
-      (!config.recordNudges && !via.record) ||
-      (via.deadlineAt !== undefined && clock.nowMs() >= via.deadlineAt)
+      (!config.recordNudges && !via.recordKinds) ||
+      (via.deadlineAt !== undefined && clock.nowMs() >= via.deadlineAt) ||
+      via.remaining?.() === 0
     ) {
       return;
     }
 
-    const deadlineAt = phaseDeadline(via);
+    const deadlineAt = Math.min(
+      phaseDeadline(via),
+      clock.nowMs() + (via.remaining?.() ?? Infinity),
+    );
 
     const record = (runner: SqlRunner) =>
       recordNudgeResult(runner, {
         ids,
+        ...(via.recordKinds ? { kinds: via.recordKinds } : {}),
         error: error === null ? null : sanitizeErrorMessage(error, config.redact),
         now: clock.dbNow(),
       });
 
     try {
-      if (via.lane?.usable) {
+      if (via.handler) {
+        // The outer handler owns the session and its timeout. Never check out
+        // another connection while a one-client pool is serving this handler.
+        const result = await untilDeadline(clock, record(via.handler.db), deadlineAt);
+        if (!result.done) via.handler.discard();
+        unwrap(result, 'nudge bookkeeping');
+      } else if (via.lane?.usable) {
         // The settlement's transaction has ended: its timeouts no longer apply, so bound it here.
         await via.lane.bounded(() => record(via.lane!.db), deadlineAt, 'nudge bookkeeping');
-      } else if (via.db) {
-        // The caller owns and bounds this connection (an operator action).
-        await record(via.db);
       } else {
         await onOneLane('nudge bookkeeping', deadlineAt, record);
       }
@@ -1095,7 +1153,7 @@ export function createRuntime(config: RuntimeConfig) {
     ids: readonly string[],
     budget: Budget,
     scope: Scope = {},
-    options: { deadlineAt?: number } = {},
+    options: { deadlineAt?: number; versionRedirect?: number } = {},
   ) {
     const report = emptyReport();
 
@@ -1113,6 +1171,8 @@ export function createRuntime(config: RuntimeConfig) {
     const laneCount = Math.min(config.lanes, unique.length);
 
     const renudge: string[] = [];
+    const gated: string[] = [];
+    let earliestGateExpiry = Infinity;
     // Reserved before the claim's await, so parallel lanes can't overshoot maxJobs.
     let reserved = 0;
 
@@ -1121,10 +1181,10 @@ export function createRuntime(config: RuntimeConfig) {
       async (lane, index) => {
         const mine = unique.filter((_, i) => i % laneCount === index);
 
-        for (const id of mine) {
+        for (const [position, id] of mine.entries()) {
           if (reserved >= budget.maxJobs) {
-            renudge.push(id);
-            continue;
+            renudge.push(...mine.slice(position));
+            break;
           }
 
           // Reserved synchronously, before any await, so parallel lanes can't overshoot maxJobs.
@@ -1133,20 +1193,28 @@ export function createRuntime(config: RuntimeConfig) {
           // A retired lane (settlement watchdog) hands its share to the next invocation.
           if (!(await lane.ready(deadlineAt))) {
             reserved--;
-            renudge.push(id);
-            continue;
+            renudge.push(...mine.slice(position));
+            break;
           }
 
           const remaining = deadlineAt - clock.nowMs();
+          // A lease starts after checkout. Its spare settlement margin can absorb
+          // checkout time. runClaimed checks the actual deadline after SQL.
+          const kinds = kindFilter(remaining + (LEASE_MARGIN_MS - MIN_SETTLE_WINDOW_MS), scope);
+          if (kinds.length > 0 && !kinds.some((kind) => kind.fits)) {
+            reserved--;
+            // No job on this route can start. Hand the whole tail off without a claim per ID.
+            emit({ type: 'nudge_miss', jobId: id, result: 'over_budget' });
+            renudge.push(...mine.slice(position));
+            break;
+          }
           const claimedAtMs = clock.nowMs();
           const [result] = await lane.bounded(
             () =>
               claimByIds(lane.db, {
                 ...gate,
                 ids: [id],
-                // The lease starts at claim, after checkout. Its spare settlement margin
-                // can absorb checkout time; runClaimed rechecks the actual deadline.
-                kinds: kindFilter(remaining + (LEASE_MARGIN_MS - MIN_SETTLE_WINDOW_MS), scope),
+                kinds,
                 leaseToken: uuidv7(),
                 now: clock.dbNow(),
               }),
@@ -1163,11 +1231,13 @@ export function createRuntime(config: RuntimeConfig) {
             reserved--;
             emit({ type: 'nudge_miss', jobId: id, result: result.result });
 
-            if (
-              result.result === 'over_budget' ||
-              result.result === 'locked' ||
-              result.result === 'newer_version'
-            ) {
+            if (result.result === 'newer_version') {
+              gated.push(id);
+              earliestGateExpiry = Math.min(
+                earliestGateExpiry,
+                claimedAtMs + result.gateRemainingMs,
+              );
+            } else if (result.result === 'over_budget' || result.result === 'locked') {
               renudge.push(id);
             }
 
@@ -1180,9 +1250,32 @@ export function createRuntime(config: RuntimeConfig) {
       deadlineAt,
     );
 
-    await nudgeLane(scope.lane ?? 'default', renudge, RENUDGE_DELAY_SECONDS, {
-      ...(options.deadlineAt === undefined ? {} : { deadlineAt: options.deadlineAt }),
-    });
+    const route = scope.lane ?? 'default';
+    if (renudge.length > 0) {
+      if (options.deadlineAt !== undefined && clock.nowMs() >= options.deadlineAt) {
+        throw new DeadlineExceededError('queue invocation');
+      }
+      await nudgeLane(route, renudge, RENUDGE_DELAY_SECONDS, {
+        ...options,
+        recordKinds: kindFilter(Infinity, scope).map((kind) => kind.kind),
+      });
+    }
+    if (gated.length > 0) {
+      // A fresh message resets Cloudflare's attempts. Carry backoff only on the IDs
+      // that missed the version gate, leaving ordinary handoffs on their short delay.
+      const exponent = Math.min(options.versionRedirect ?? 0, MAX_VERSION_REDIRECT_EXPONENT);
+      const untilExpiry = Math.max(1, Math.ceil((earliestGateExpiry - clock.nowMs()) / 1_000));
+      const delay = Math.min(
+        MAX_VERSION_REDIRECT_SECONDS,
+        RENUDGE_DELAY_SECONDS * 2 ** exponent,
+        untilExpiry,
+      );
+      await nudgeLane(route, gated, delay, {
+        ...options,
+        recordKinds: kindFilter(Infinity, scope).map((kind) => kind.kind),
+        versionRedirect: Math.min(exponent + 1, MAX_VERSION_REDIRECT_EXPONENT),
+      });
+    }
 
     return report;
   }
@@ -1222,7 +1315,7 @@ export function createRuntime(config: RuntimeConfig) {
             return;
           }
 
-          const kinds = kindFilter(remaining, scope);
+          const kinds = kindFilter(remaining, scope, trigger === 'sweep' ? budget.deadlineMs : 0);
 
           if (kinds.length > 0 && !kinds.some((k) => k.fits)) {
             report.reachedDeadline = true;
@@ -1267,91 +1360,182 @@ export function createRuntime(config: RuntimeConfig) {
   }
 
   // Long kinds get a durable path through the queue (15 min budget) even when every nudge is lost.
-  async function handoff(budgetMs: number, limit = 100, options: { deadlineAt?: number } = {}) {
+  async function handoff(
+    budgetMs: number,
+    limit = 100,
+    options: { deadlineAt?: number; turn?: number } = {},
+  ) {
     const deadlineAt = phaseDeadline(options);
+    const targets: { lane: string; kinds: string[] }[] = [];
+    const failures: unknown[] = [];
     let handed = 0;
 
-    for (const laneName of registry.lanes()) {
-      if (!queueFor(laneName)) continue;
-      const long = kindFilter(budgetMs, { lane: laneName })
+    for (const lane of registry.lanes()) {
+      if (!queueFor(lane)) continue;
+      const kinds = kindFilter(budgetMs, { lane })
         .filter((k) => !k.fits)
         .map((k) => k.kind);
-
-      if (long.length === 0) {
-        continue;
-      }
-
-      const ids = await onOneLane('handoff', deadlineAt, (db) =>
-        listDueJobIds(db, {
-          kinds: long,
-          limit,
-          now: clock.dbNow(),
-          nudgeCooldownMs: HANDOFF_COOLDOWN_MS,
-          ...gate,
-        }),
-      );
-
-      await nudgeLane(laneName, ids, 0, { deadlineAt, record: true });
-      handed += ids.length;
+      if (kinds.length > 0) targets.push({ lane, kinds });
     }
 
+    // Pay for one checkout across all routes. Slicing checkout time by route
+    // count can leave *every* route too little time to even start a listing.
+    let session: Lane | undefined;
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const { lane, kinds } = targets[((options.turn ?? 0) + i) % targets.length]!;
+        const remaining = targets.length - i;
+        if (clock.nowMs() >= deadlineAt) {
+          failures.push(new DeadlineExceededError('handoff'));
+          break;
+        }
+        try {
+          if (!session?.usable) session = await openLane(deadlineAt);
+          const active = session;
+          // Give the first listing enough time to make progress even with many
+          // routes. A stuck queue send still gets only its share of the time left.
+          const now = clock.nowMs();
+          const listBy = Math.min(
+            deadlineAt,
+            now + Math.max(10_000, Math.ceil((deadlineAt - now) / remaining)),
+          );
+          const ids = await active.bounded(
+            () =>
+              listDueJobIds(active.db, {
+                kinds,
+                limit,
+                now: clock.dbNow(),
+                nudgeCooldownMs: HANDOFF_COOLDOWN_MS,
+                ...gate,
+              }),
+            listBy,
+            'handoff',
+          );
+          const readyAt = clock.nowMs();
+          const sendBy = readyAt + Math.ceil((deadlineAt - readyAt) / remaining);
+          await nudgeLane(lane, ids, 0, { deadlineAt: sendBy, recordKinds: kinds, lane: active });
+          handed += ids.length;
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+    } finally {
+      await session?.close();
+    }
+
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, 'multiple handoff lanes failed');
     return handed;
   }
 
   // Only this outbox's kinds: another app's jobs are its own sweep's business.
   // Count-limited *and* time-limited: many slow-but-completing settlements can't eat the invocation.
-  async function recover(limit: number, options: { deadlineAt?: number } = {}) {
-    const report = emptyReport();
-    const kinds = registeredKinds;
+  async function recover(limit: number, options: { deadlineAt?: number; report?: RunReport } = {}) {
+    const report = options.report ?? emptyReport();
     const deadlineAt = options.deadlineAt ?? clock.nowMs() + DEFAULT_RECOVERY_BUDGET_MS;
 
-    await withLanes(
-      1,
-      async (lane) => {
+    // Only the lease identifiers and counters are paged. Load hook metadata one job at a time.
+    const skipped: string[] = [];
+    let attempted = 0;
+    let lane = await openLane(deadlineAt);
+
+    const hasTime = () => {
+      if (deadlineAt - clock.nowMs() >= MIN_SETTLE_WINDOW_MS) return true;
+      report.reachedDeadline = true;
+      return false;
+    };
+
+    const ready = async () => {
+      if (!hasTime()) return false;
+
+      // A watchdog retires its whole lane. Never give an abandoned hook a new session.
+      if (!lane.usable) {
+        await lane.close();
+        lane = await openLane(deadlineAt);
+      }
+
+      return (await lane.ready(deadlineAt)) && hasTime();
+    };
+
+    try {
+      while (attempted < limit && (await ready())) {
+        const pageSize = Math.min(50, limit - attempted);
         const expired = await lane.bounded(
-          () => listExpiredLeases(lane.db, { ...gate, limit, now: clock.dbNow(), kinds }),
+          () =>
+            listExpiredLeases(lane.db, {
+              ...gate,
+              limit: pageSize,
+              now: clock.dbNow(),
+              kinds: registeredKinds,
+              rotate: !!config.onTransition,
+              skipIds: skipped,
+            }),
           deadlineAt,
           'recovery listing',
         );
 
         for (const lease of expired) {
-          const job = registry.get(lease.kind);
+          if (!(await ready())) return report;
+          const job = registry.get(lease.kind)!;
+          attempted++;
 
-          // The rest stay expired and durable: the next sweep recovers them.
-          if (deadlineAt - clock.nowMs() < MIN_SETTLE_WINDOW_MS) {
-            report.reachedDeadline = true;
+          const failedBefore = report.settleFailed;
+          try {
+            let metadata: ClaimedJob['metadata'] = {};
+            if (config.onTransition) {
+              const rotated = await lane.bounded(
+                () => markRecoveryAttempt(lane.db, lease, clock.dbNow()),
+                deadlineAt,
+                'recovery rotation',
+              );
+              if (!rotated) {
+                // A lock alone does not prove another worker settled this lease.
+                const held = await lane.bounded(
+                  () =>
+                    isLeaseHeld(lane.db, {
+                      jobId: lease.id,
+                      leaseToken: lease.leaseToken,
+                      now: clock.dbNow(),
+                      requireExpiredLease: true,
+                    }),
+                  deadlineAt,
+                  'recovery lease check',
+                );
+                if (!held) recordLostLease(report, lease);
+                skipped.push(lease.id);
+                continue;
+              }
+              metadata = rotated;
+              if (!hasTime()) return report;
+            }
 
-            return;
-          }
-
-          if (!(await lane.ready(deadlineAt))) {
-            return;
-          }
-
-          if (!job) {
+            await settle(
+              lane,
+              job,
+              { ...lease, metadata, payload: null },
+              { type: 'lease_expired' },
+              report,
+              { thrown: false, recovered: true, trigger: 'recovery' },
+              startSettlement(undefined, deadlineAt),
+            );
+          } catch (error) {
+            recordError(report, error);
+            emit({ type: 'infra_error', operation: 'recover', ...dbFault(error) });
+            skipped.push(lease.id);
             continue;
           }
 
-          const claimed: ClaimedJob = {
-            ...lease,
-            payload: null,
-            stickyCode: lease.stickyCode ?? null,
-          };
-
-          // The lease already expired: the settlement is capped by recovery's deadline.
-          await settle(
-            lane,
-            job,
-            claimed,
-            { type: 'lease_expired' },
-            report,
-            { thrown: false, recovered: true, trigger: 'recovery' },
-            startSettlement(undefined, deadlineAt),
-          );
+          // Leave an uncertain outcome to the next tick, even when this page was full.
+          if (report.settleFailed > failedBefore) skipped.push(lease.id);
         }
-      },
-      deadlineAt,
-    );
+
+        if (expired.length < pageSize) break;
+      }
+    } finally {
+      report.reachedLimit = attempted >= limit;
+      if (clock.nowMs() >= deadlineAt) report.reachedDeadline = true;
+      await lane.close();
+    }
 
     return report;
   }
@@ -1449,6 +1633,7 @@ export function createRuntime(config: RuntimeConfig) {
         options.deadlineAt ?? Infinity,
         clock.nowMs() + QUEUE_SEND_TIMEOUT_MS,
       );
+      if (clock.nowMs() >= deadlineAt) throw new DeadlineExceededError('continuation send');
       unwrap(await untilDeadline(clock, queue.send(message), deadlineAt), 'continuation send');
       emit({ type: 'continuation_sent', lane });
 
@@ -1482,7 +1667,10 @@ export function createRuntime(config: RuntimeConfig) {
     hasBacklog,
     monitorBacklog,
     continueDrain,
-    hasCronOnlyLanes,
+    registeredKinds,
+    version: config.version,
+    hasCronOnlyLanes: cronOnlyKinds.length > 0,
+    cronOnlyKinds,
     lanes: () => registry.lanes(),
     nowMs: () => clock.nowMs(),
     sleep: (ms: number) => clock.sleep(ms),

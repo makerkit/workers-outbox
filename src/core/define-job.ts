@@ -48,8 +48,9 @@ export interface JobContext<Deps = unknown> {
   /**
    * The lane's own session (the outbox's `connect`, its role and Hyperdrive config), not your
    * app's database. Fenced: once the attempt returns or is settled as `timeout`, every method call
-   * on it, on a `tx` from its `transaction()`, or on a captured method rejects. A query builder
-   * created before that and awaited after it is not covered. Typed as the minimal `OutboxDb`; the
+   * on it, on a `tx` from its `transaction()`, or on a captured method rejects. An in-flight
+   * statement or COMMIT can still land. A query builder created before revocation and awaited
+   * after it is outside this guard. Typed as the minimal `OutboxDb`. The
    * object is whatever your connector's `db` is (e.g. a drizzle database). Never await an external
    * call inside `ctx.db.transaction()`; for writes that must commit with the job's completion, use
    * `ok({ commit })`.

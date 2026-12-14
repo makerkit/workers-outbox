@@ -2,15 +2,23 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { v7 as uuidv7 } from 'uuid';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import { OUTBOX_PERFORMANCE_MIGRATION } from '../sql';
 import { pgSuiteDrivers, pgUrls, type PgDriver } from '../test-support/drivers';
 import { recordingRunner } from '../test-support/recording-runner';
 import {
+  cancelJob,
+  cancelJobs,
   claimByIds,
   claimDue,
   deleteFinishedJobs,
+  deleteTenantJobs,
   insertJob,
+  listExpiredLeases,
   listJobs,
+  markRecoveryAttempt,
   replayJob,
+  replayJobs,
+  rescheduleNow,
   settleJob,
   type KindFilter,
   type NewJob,
@@ -45,6 +53,19 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
     beforeEach(() => driver.reset());
 
     afterAll(() => driver.close());
+
+    // Verify the competing statement took its snapshot before the first change committed.
+    async function waitForLock(pid: number) {
+      for (let i = 0; i < 200; i++) {
+        const { rows } = await driver.pool.query(
+          'SELECT cardinality(pg_blocking_pids($1)) > 0 AS blocked',
+          [pid],
+        );
+        if (rows[0].blocked) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error('second operation never waited on the first');
+    }
 
     it('never hands one job to two concurrent claimers', async () => {
       const total = 200;
@@ -85,6 +106,172 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
 
       expect(claimed).toHaveLength(total);
       expect(new Set(claimed).size).toBe(total);
+    });
+
+    it('stores immediate and delayed jobs on the correct side of the statement timestamp', async () => {
+      const producer = await driver.pool.connect();
+      try {
+        await producer.query('BEGIN');
+        // Compare inside each INSERT, before client round trips can hide sub-millisecond errors.
+        await producer.query(`ALTER TABLE outbox.job ADD CONSTRAINT check_due_instant CHECK (
+          CASE WHEN kind = 'immediate' THEN available_at <= statement_timestamp()
+          ELSE available_at >= statement_timestamp() + interval '100 milliseconds' END
+        )`);
+        const db = drizzle({ client: producer });
+        for (let i = 0; i < 10; i++) {
+          await insertJob(db, newJob({ kind: 'immediate' }), null);
+          await insertJob(db, newJob({ delayMs: 100 }), null);
+        }
+      } finally {
+        await producer.query('ROLLBACK');
+        producer.release();
+      }
+    });
+
+    it('measures delay from the insert even in a long-running producer transaction', async () => {
+      const producer = await driver.pool.connect();
+      const job = newJob({ delayMs: 100 });
+      try {
+        await producer.query('BEGIN');
+        await producer.query('SELECT pg_sleep(0.15)');
+        const before = await producer.query('SELECT clock_timestamp()::text AS t');
+        await insertJob(drizzle({ client: producer }), job, null);
+        await producer.query('COMMIT');
+        const { rows } = await driver.pool.query(
+          `SELECT available_at >= $2::timestamptz + interval '100 milliseconds' AS respected,
+                  available_at - interval '1 millisecond' AS early, available_at AS due
+           FROM outbox.job WHERE id=$1`,
+          [job.id, before.rows[0].t],
+        );
+        expect(rows[0].respected).toBe(true);
+        const claim = (now: Date) =>
+          claimDue(driver.db, {
+            kinds: [EMAIL],
+            limit: 1,
+            trigger: 'sweep',
+            leaseToken: uuidv7(),
+            now,
+          });
+        expect(await claim(rows[0].early)).toEqual([]);
+        expect(await claim(rows[0].due)).toMatchObject([{ id: job.id }]);
+      } finally {
+        producer.release(true);
+      }
+    });
+
+    it.each(['single', 'bulk'])(
+      'reports an already cancelled row after a competing %s cancellation',
+      async (method) => {
+        const first = await driver.pool.connect();
+        const second = await driver.pool.connect();
+        try {
+          const { id } = await insertJob(driver.db, newJob(), null);
+          await first.query('BEGIN');
+          await cancelJob(drizzle({ client: first }), { ref: { id }, reason: 'first', now: null });
+          const observer = drizzle({ client: second });
+          const pid = (await second.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+          const pending =
+            method === 'single'
+              ? cancelJob(observer, { ref: { id }, reason: 'second', now: null })
+              : cancelJobs(observer, { ids: [id], reason: 'second', now: null }).then(
+                  (results) => results[id],
+                );
+          await waitForLock(pid);
+          await first.query('COMMIT');
+          expect(await pending).toBe('already_terminal');
+          expect(
+            (
+              await second.query(
+                'SELECT terminal_reason, started_attempts FROM outbox.job WHERE id=$1',
+                [id],
+              )
+            ).rows,
+          ).toEqual([{ terminal_reason: 'first', started_attempts: 0 }]);
+        } finally {
+          first.release(true);
+          second.release(true);
+        }
+      },
+    );
+
+    it.each([
+      ['cancel', 'cancelled', 'cancelled'],
+      ['cancelMany', 'cancelled', 'cancelled'],
+      ['retryNow', 'rescheduled', 'pending'],
+      ['replay', 'replayed', 'pending'],
+      ['replayMany', 'replayed', 'pending'],
+    ])(
+      'decides %s on the locked status after a concurrent change',
+      async (operation, result, status) => {
+        const first = await driver.pool.connect();
+        const second = await driver.pool.connect();
+        try {
+          const { id } = await insertJob(driver.db, newJob(), null);
+          const cancellation = { ref: { id }, reason: 'stop', now: null };
+          const replaying = operation.startsWith('replay');
+          if (!replaying) await cancelJob(driver.db, cancellation);
+          const pid = (await second.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+          const writer = drizzle({ client: first });
+          const db = drizzle({ client: second });
+          await first.query('BEGIN');
+          if (replaying) await cancelJob(writer, cancellation);
+          else await replayJob(writer, { id, now: null });
+          const run = async () => {
+            switch (operation) {
+              case 'cancel':
+                return cancelJob(db, cancellation);
+              case 'cancelMany':
+                return (await cancelJobs(db, { ids: [id], reason: 'stop', now: null }))[id];
+              case 'retryNow':
+                return (await rescheduleNow(db, { id, now: null })).result;
+              case 'replay':
+                return replayJob(db, { id, now: null });
+              case 'replayMany':
+                return (await replayJobs(db, { ids: [id], now: null }))[id];
+            }
+          };
+          const pending = run();
+          await waitForLock(pid);
+          await first.query('COMMIT');
+          expect(await pending).toBe(result);
+          expect(
+            (await second.query('SELECT status, started_attempts FROM outbox.job')).rows,
+          ).toEqual([{ status, started_attempts: 0 }]);
+        } finally {
+          first.release(true);
+          second.release(true);
+        }
+      },
+    );
+
+    it('fills the erase batch even when retention removed a selected row while waiting', async () => {
+      const tenantKey = 'gone';
+      const first = await driver.pool.connect();
+      const second = await driver.pool.connect();
+      try {
+        const oldest = await insertJob(driver.db, newJob({ tenantKey }), null);
+        await insertJob(driver.db, newJob({ tenantKey }), null);
+        await insertJob(driver.db, newJob({ tenantKey }), null);
+        await cancelJob(driver.db, { ref: oldest, reason: 'stop', now: new Date(0) });
+        const pid = (await second.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+        await first.query('BEGIN');
+        expect(
+          await deleteFinishedJobs(drizzle({ client: first }), {
+            batch: 1,
+            terminalRetentionMs: 1,
+            succeededRetentionMs: 1,
+            now: null,
+          }),
+        ).toBe(1);
+        const erasing = deleteTenantJobs(drizzle({ client: second }), { tenantKey, batch: 2 });
+        await waitForLock(pid);
+        await first.query('COMMIT');
+        expect(await erasing).toBe(2);
+        expect((await second.query('SELECT id FROM outbox.job')).rows).toEqual([]);
+      } finally {
+        first.release(true);
+        second.release(true);
+      }
     });
 
     it('resolves two transactions racing on one dedupe key to one created and one existing', async () => {
@@ -153,54 +340,32 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
       }
     });
 
-    it('does not delete a dead job replayed while cleanup waited on its row lock', async () => {
+    it('skips a locked replay and fills the retention batch with another expired job', async () => {
       const { id } = await insertJob(driver.db, newJob({ dedupeKey: 'replayed' }), null);
+      const other = await insertJob(driver.db, newJob({ dedupeKey: 'expired' }), null);
       await driver.pool.query(
-        `UPDATE "outbox"."job" SET status = 'dead', terminal_reason = 'failed', finished_at = now() - interval '200 days' WHERE id = $1`,
-        [id],
+        `UPDATE "outbox"."job" SET status = 'dead', terminal_reason = 'failed', finished_at = now() - interval '200 days'`,
       );
       const replay = await driver.pool.connect();
-
       try {
         await replay.query('BEGIN');
         expect(await replayJob(drizzle({ client: replay }), { id, now: null })).toBe('replayed');
-
-        const cleanup = deleteFinishedJobs(driver.db, {
+        const deleted = await deleteFinishedJobs(driver.db, {
           succeededRetentionMs: 86_400_000,
           terminalRetentionMs: 86_400_000,
-          batch: 100,
+          batch: 1,
           now: null,
         });
-        // Commit only once the DELETE is blocked on the row lock: committing earlier lets its
-        // snapshot already see `pending`, and the test would pass without the fix.
-        const deadline = Date.now() + 5_000;
-
-        for (;;) {
-          const { rows: waiting } = await driver.pool.query<{ n: number }>(
-            `SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`,
-          );
-
-          if ((waiting[0]?.n ?? 0) > 0) {
-            break;
-          }
-
-          if (Date.now() > deadline) {
-            throw new Error('cleanup never blocked on the replayed row');
-          }
-
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
-
+        expect(deleted).toBe(1);
+        expect(
+          (await driver.pool.query('SELECT id FROM outbox.job WHERE id = $1', [other.id])).rows,
+        ).toEqual([]);
         await replay.query('COMMIT');
-
-        expect(await cleanup).toBe(0);
-        const { rows } = await driver.pool.query(
-          `SELECT status FROM "outbox"."job" WHERE id = $1`,
-          [id],
-        );
-        expect(rows).toEqual([{ status: 'pending' }]);
+        expect((await driver.pool.query('SELECT id, status FROM outbox.job')).rows).toEqual([
+          { id, status: 'pending' },
+        ]);
       } finally {
-        replay.release();
+        replay.release(true);
       }
     });
 
@@ -280,6 +445,21 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
         await driver.pool.query('ANALYZE "outbox"."job"');
       });
 
+      // Exercise the same set of indexes that users get from the optional migration.
+      async function withPerformanceIndexes(check: () => Promise<void>) {
+        try {
+          for (const statement of OUTBOX_PERFORMANCE_MIGRATION.statements) {
+            await driver.pool.query(statement);
+          }
+          await driver.pool.query('ANALYZE outbox.job');
+          await check();
+        } finally {
+          await driver.pool.query(
+            'DROP INDEX IF EXISTS outbox.job_created_idx, outbox.job_recovery_idx, outbox.job_kind_due_idx',
+          );
+        }
+      }
+
       const planOf = async (
         run: (db: ReturnType<typeof recordingRunner>['runner']) => Promise<unknown>,
       ) => {
@@ -329,6 +509,93 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
 
         expect(seqScansJob(plan)).toBe(false);
         expect(plan).toMatch(/job_claim_due_idx|job_pending_kind_idx|job_retrying_kind_idx/);
+      });
+
+      it('uses a time upper bound for an entirely future queue', async () => {
+        const plan = await planOf((db) =>
+          claimDue(db, {
+            kinds: [EMAIL],
+            limit: 1,
+            trigger: 'sweep',
+            leaseToken: uuidv7(),
+            now: new Date(0),
+          }),
+        );
+        expect(plan).toMatch(/"Index Cond":"[^"]*COALESCE\(next_attempt_at, available_at\) <=/);
+      });
+
+      it.each([null, 'tenant-a'])(
+        'uses both index keys on a duplicate lookup for %s',
+        async (tenantKey) => {
+          const job = newJob({ tenantKey });
+          await insertJob(driver.db, job, null);
+          const plan = await planOf((db) => insertJob(db, { ...job, id: uuidv7() }, null));
+          expect(plan).toContain('job_tenant_dedupe_key_unique');
+          expect(plan).toMatch(/"Index Cond":"[^"]*COALESCE\(tenant_key[^"]*dedupe_key/);
+        },
+      );
+
+      it('uses the optional index without changing the newest jobs or their cursor', async () => {
+        const page = { order: 'desc', limit: 50 } as const;
+        const baseline = await listJobs(driver.db, page);
+        await withPerformanceIndexes(async () => {
+          const plan = await planOf((db) => listJobs(db, page));
+          expect(plan).toContain('job_created_idx');
+          expect(seqScansJob(plan)).toBe(false);
+          expect(await listJobs(driver.db, page)).toEqual(baseline);
+        });
+      });
+
+      it('uses expiry order until a recovery hook rotates the head of a large backlog', async () => {
+        await driver.pool.query(`
+          UPDATE outbox.job SET status = 'processing', lease_token = gen_random_uuid(),
+            leased_until = now() - interval '1 hour' + substring(dedupe_key from 6)::int * interval '1 ms',
+            updated_at = now() - interval '2 hours'`);
+        await driver.pool.query('ANALYZE outbox.job');
+        const request = { limit: 50, now: null, rotate: true };
+        const normal = await planOf((db) => listExpiredLeases(db, request));
+        expect(normal).toContain('job_lease_expiry_idx');
+        expect(normal).not.toContain('"Node Type":"Sort"');
+
+        const [first] = await listExpiredLeases(driver.db, request);
+        await markRecoveryAttempt(driver.db, first!, null);
+        const baseline = await listExpiredLeases(driver.db, request);
+        expect(baseline).toHaveLength(50);
+        expect(baseline.map((lease) => lease.id)).not.toContain(first!.id);
+        await withPerformanceIndexes(async () => {
+          const rotated = await planOf((db) => listExpiredLeases(db, request));
+          expect(rotated).toContain('job_recovery_idx');
+          expect(rotated).not.toContain('"Node Type":"Sort"');
+          expect(await listExpiredLeases(driver.db, request)).toEqual(baseline);
+        });
+      });
+
+      it('bounds a single kind by time and preserves global due order for multiple kinds', async () => {
+        await driver.pool
+          .query(`UPDATE outbox.job SET kind = 'other', available_at = now() - interval '1 hour'
+          WHERE available_at <= now()`);
+        const mail = await insertJob(driver.db, newJob(), null);
+        await withPerformanceIndexes(async () => {
+          const claim = {
+            kinds: [EMAIL],
+            limit: 1,
+            trigger: 'sweep' as const,
+            leaseToken: uuidv7(),
+            now: null,
+          };
+          const plan = await planOf((db) => claimDue(db, claim));
+          expect(plan).toContain('job_kind_due_idx');
+          expect(plan).toMatch(
+            /"Index Cond":"[^"]*kind = [^"]*COALESCE\(next_attempt_at, available_at\) <=/,
+          );
+          const mixed = await claimDue(driver.db, {
+            ...claim,
+            kinds: [EMAIL, { ...EMAIL, kind: 'other' }],
+          });
+          expect(mixed[0]?.kind).toBe('other');
+          expect((await claimDue(driver.db, claim))[0]?.id).toBe(mail.id);
+          expect(await claimDue(driver.db, claim)).toEqual([]);
+        });
       });
 
       it('claims a rare kind through the kind-filtered partial index', async () => {

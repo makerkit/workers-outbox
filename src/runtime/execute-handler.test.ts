@@ -233,6 +233,37 @@ describe('executeHandler: the timeout starts with the attempt', () => {
 });
 
 describe('Workers clocks advance at I/O boundaries', () => {
+  it('keeps a completed result across a transient clock-check replacement failure', async () => {
+    const handle = vi.fn(async () => ok());
+    const job = defineJob({ kind: claimed.kind, timeoutMs: 1_000, payload: z.number(), handle });
+    const db: OutboxDb = {
+      execute: async () => {
+        if (handle.mock.calls.length > 0) throw new Error('Query read timeout');
+        return [];
+      },
+      transaction: (fn) => fn(db),
+    };
+    const replaceDb = vi
+      .fn(async () => fakeDb)
+      .mockRejectedValueOnce(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+    vi.stubGlobal('WebSocketPair', () => ({}));
+    try {
+      const result = await executeHandler({
+        job,
+        claimed,
+        db,
+        replaceDb,
+        deps: {},
+        clock: createTestClock(),
+      });
+      expect(result.outcome.type).toBe('ok');
+      expect(handle).toHaveBeenCalledOnce();
+      expect(replaceDb).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('rejects a late result when the first post-handler clock read hits a discarded session', async () => {
     let closed = false;
     let visible = 0;

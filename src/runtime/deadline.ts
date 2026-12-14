@@ -14,6 +14,12 @@ export type Bounded<T> = { done: true; value?: T; error?: unknown } | { done: fa
 // when that clock jumps (a test clock, or a large NTP correction).
 const POLL_MS = 250;
 
+/** Carry elapsed wall time across sequential waits, even under a frozen runtime clock. */
+export function remainingBudget(clock: Clock, deadlineAt: number) {
+  const wallEnd = Date.now() + (deadlineAt - clock.nowMs());
+  return () => Math.max(0, Math.min(deadlineAt - clock.nowMs(), wallEnd - Date.now()));
+}
+
 /**
  * Waits for `work` until `deadlineAt` on `clock` — or until the same span of real time passes,
  * whichever is first, so a stalled or frozen clock can't stretch it. Never rejects. A late result

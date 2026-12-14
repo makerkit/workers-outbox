@@ -7,10 +7,11 @@ import { z } from 'zod';
 
 import type { OutboxDb } from './types';
 
+import { createScheduledHandler } from '../cloudflare/scheduled-handler';
 import { defineJob } from '../core/define-job';
 import { ok } from '../core/outcome';
 import { createPgPoolConnector } from '../pg';
-import { insertJob } from '../store/outbox-store';
+import { claimDue, insertJob } from '../store/outbox-store';
 import { pgSuiteDrivers, pgUrls, type PgDriver } from '../test-support/drivers';
 import { createOutbox, RUNTIME } from './create-outbox';
 import { jobRow, laneConnector, recordingEvents, testClock } from './runtime-harness.test-support';
@@ -40,6 +41,29 @@ describe.skipIf(pgUrls().length === 0).each(drivers)('runtime sessions on $name'
     payload: z.object({ n: z.number() }),
     timeoutMs: 1_000,
     handle: async () => ok(),
+  });
+
+  it('rolls back a handler transaction whose last statement completes after abort', async () => {
+    let finished = false;
+    const slow = defineJob({
+      kind: 'slow',
+      payload: z.number(),
+      timeoutMs: 150,
+      retry: { maxAttempts: 1 },
+      handle: async (_, ctx) => {
+        await ctx.db.transaction(async (tx) => {
+          await tx.execute(sql`UPDATE app_row SET v = v+1 FROM pg_sleep(0.35)`);
+          finished = true;
+        });
+        return ok();
+      },
+    });
+    const box = createOutbox({ jobs: [slow], connect: createPgPoolConnector(driver.pool) });
+    await box.enqueue(driver.db, slow, { payload: 1, dedupeKey: 'slow' });
+    const report = await box[RUNTIME].drain({ maxJobs: 1, deadlineMs: 60_000 }, 'sweep');
+    expect(finished).toBe(true);
+    expect(report.dead).toBe(1);
+    expect((await driver.pool.query('SELECT v FROM app_row')).rows).toEqual([{ v: 0 }]);
   });
 
   // port: submission-lock-order.postgres:77
@@ -169,6 +193,83 @@ describe.skipIf(pgUrls().length === 0).each(drivers)('runtime sessions on $name'
       await pool.end();
     }
   });
+
+  it.each([1, 50])(
+    'a stalled hook cannot monopolize recovery with limit %i',
+    async (recoveryLimit) => {
+      const clock = testClock();
+      const events = recordingEvents();
+      const connector = laneConnector(driver);
+      const older = uuidv7();
+      const newer = uuidv7();
+      let stalled = true;
+      const tick = createScheduledHandler(
+        () =>
+          createOutbox({
+            jobs: [job],
+            clock,
+            connect: connector.connect,
+            events: events.sink,
+            onTransition: async (_tx, event) => {
+              if (stalled && event.job.id === older) {
+                clock.advance(27_000);
+                await new Promise<void>(() => {});
+              }
+            },
+          }),
+        { recoveryLimit },
+      );
+
+      for (const id of [older, newer]) {
+        await insertJob(
+          driver.db,
+          {
+            id,
+            kind: job.kind,
+            dedupeKey: id,
+            payload: { n: 1 },
+            tenantKey: null,
+            correlationId: null,
+            metadata: {},
+            delayMs: 0,
+          },
+          clock.current(),
+        );
+        await claimDue(driver.db, {
+          kinds: [{ kind: job.kind, leaseMs: job.leaseMs, fits: true }],
+          limit: 1,
+          trigger: 'sweep',
+          leaseToken: uuidv7(),
+          now: clock.current(),
+        });
+        clock.advance(1_000);
+      }
+      clock.advance(job.leaseMs);
+      const before = await jobRow(driver, older);
+      await tick({}, {}, {});
+      if (recoveryLimit === 1) {
+        expect(events.of('sweep_finished')[0]?.recoveryReachedLimit).toBe(true);
+        await tick({}, {}, {});
+      }
+      expect(connector.ends[0]?.how).toBe('destroy');
+      expect(events.of('settle_failed')).toHaveLength(1);
+      expect(await jobRow(driver, newer)).toMatchObject({
+        status: 'succeeded',
+        started_attempts: 2,
+      });
+      expect(await jobRow(driver, older)).toMatchObject({
+        status: 'processing',
+        lease_token: before!.lease_token,
+        leased_until: before!.leased_until,
+      });
+      stalled = false;
+      await tick({}, {}, {});
+      expect(await jobRow(driver, older)).toMatchObject({
+        status: 'succeeded',
+        started_attempts: 2,
+      });
+    },
+  );
 
   // port: submission-outbox-queue.server:170
   it('lanes run jobs on their own clients, never sharing one', async () => {

@@ -109,6 +109,68 @@ describe('testing harness', () => {
     expect(await status(idOf(job))).toBe('pending');
   });
 
+  it('advances past foreign jobs and respects the version gate of each registered job', async () => {
+    const clock = createTestClock();
+    const start = clock.nowMs();
+    const seen: [string, number][] = [];
+    const job = defineJob({
+      kind: 'mail',
+      timeoutMs: 1_000,
+      payload: z.string(),
+      handle: async (payload) => {
+        seen.push([payload, clock.nowMs() - start]);
+        return ok();
+      },
+    });
+    const other = defineJob({
+      kind: 'foreign',
+      timeoutMs: 1_000,
+      payload: z.string(),
+      handle: async () => ok(),
+    });
+    const options = { connect: test.connect, clock };
+    const newer = createOutbox({ ...options, jobs: [job, other], version: { timestamp: 2 } });
+    const older = createOutbox({ ...options, jobs: [job], version: { timestamp: 1, gateMs: 500 } });
+    const foreign = await newer.enqueue(test.db, other, { payload: 'unrelated', dedupeKey: 'a' });
+    await newer.enqueue(test.db, job, { payload: 'gated', dedupeKey: 'b' });
+    await older.enqueue(test.db, job, { payload: 'own', dedupeKey: 'c', delayMs: 100 });
+    expect(await runUntilIdle(older, { clock, db: test.db })).toMatchObject({ succeeded: 2 });
+    expect(seen).toEqual([
+      ['own', 100],
+      ['gated', 500],
+    ]);
+    expect(await status(idOf(foreign))).toBe('pending');
+  });
+
+  it('runs the longest supported job and advances past a crashed attempt’s exact expiry', async () => {
+    const clock = createTestClock();
+    const job = defineJob({
+      kind: 'long',
+      timeoutMs: 600_000,
+      payload: z.number(),
+      handle: async () => ok(),
+    });
+    const outbox = createOutbox({ jobs: [job], connect: test.connect, clock });
+    const first = idOf(await outbox.enqueue(test.db, job, { payload: 1, dedupeKey: 'long' }));
+    expect(await runUntilIdle(outbox)).toMatchObject({ succeeded: 1 });
+    expect(await status(first)).toBe('succeeded');
+
+    const crashed = idOf(await outbox.enqueue(test.db, job, { payload: 2, dedupeKey: 'crash' }));
+    const start = clock.nowMs();
+    await test.db.execute(sql`WITH claimed AS (
+        UPDATE outbox.job SET status='processing', started_attempts=1, lease_token=gen_random_uuid(),
+          leased_until=${new Date(start + job.leaseMs).toISOString()}::timestamptz
+        WHERE id=${crashed} RETURNING *
+      ) INSERT INTO outbox.attempt (job_id, kind, attempt_no, lease_token, trigger, started_at)
+        SELECT id, kind, 1, lease_token, 'sweep', created_at FROM claimed`);
+    expect(await runUntilIdle(outbox, { clock, db: test.db })).toMatchObject({
+      retrying: 1,
+      succeeded: 1,
+    });
+    expect(clock.nowMs()).toBe(start + job.leaseMs + 1);
+    expect(await status(crashed)).toBe('succeeded');
+  });
+
   it('throws rather than hang on a job that retries forever', async () => {
     const forever = defineJob({
       kind: 'forever',
@@ -146,6 +208,62 @@ describe('outbox.transaction', () => {
     timeoutMs: 1_000,
     payload: z.string(),
     handle: async () => ok(),
+  });
+
+  it('closes the enqueue scope on return and refuses to commit with pending enqueues', async () => {
+    const outbox = createOutbox({ jobs: [email], connect: test.connect });
+    const request = { payload: 'a', dedupeKey: 'a' };
+    const late = await outbox.transaction(
+      test.db,
+      async (_tx, enqueue) => () => enqueue(email, request),
+    );
+    await expect(late()).rejects.toThrow(/callback has finished/);
+    await expect(
+      outbox.transaction(test.db, async (_tx, enqueue) => {
+        void enqueue(email, request);
+      }),
+    ).rejects.toThrow(/await all scoped enqueues/);
+    expect(await runUntilIdle(outbox)).toMatchObject({ claimed: 0 });
+    const results = await outbox.transaction(test.db, async (_tx, enqueue) =>
+      Promise.all([enqueue(email, request), enqueue(email, { ...request, dedupeKey: 'b' })]),
+    );
+    expect(results.map((result) => result.status)).toEqual(['created', 'created']);
+  });
+
+  it('drains an active insert before rollback and fences the follow-up dedupe read', async () => {
+    const outbox = createOutbox({ jobs: [email], connect: test.connect });
+    const events: string[] = [];
+    let started!: () => void;
+    const inserting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let delayed!: Promise<unknown>;
+    const db = {
+      async transaction<T>(work: (tx: { execute(): Promise<unknown> }) => Promise<T>) {
+        try {
+          return await work({
+            async execute() {
+              events.push('start');
+              started();
+              await new Promise((resolve) => setTimeout(resolve, 5));
+              events.push('finish');
+              return { rows: [] }; // dedupe conflict
+            },
+          });
+        } finally {
+          events.push('end');
+        }
+      },
+    };
+    await expect(
+      outbox.transaction(db, async (_tx, enqueue) => {
+        delayed = enqueue(email, { payload: 'a', dedupeKey: 'a' });
+        await inserting;
+        throw new Error('rollback');
+      }),
+    ).rejects.toThrow('rollback');
+    await expect(delayed).rejects.toThrow(/callback has finished/);
+    expect(events).toEqual(['start', 'finish', 'end']);
   });
 
   it('nudges the jobs it created, on their lane, once the transaction commits', async () => {
@@ -198,6 +316,137 @@ describe('outbox.transaction', () => {
       60: { v: 1, type: 'nudge', ids: [minute, minuteToo] },
       2: { v: 1, type: 'nudge', ids: [partial] },
     });
+  });
+
+  it('drops the notification list when a transaction decorator retries the callback', async () => {
+    const mail = recordingQueue();
+    const outbox = createOutbox({
+      jobs: [email],
+      connect: test.connect,
+      queue: { mail: mail.queue },
+    });
+    type Tx = Parameters<Parameters<typeof test.db.transaction>[0]>[0];
+    const db = {
+      async transaction<T>(fn: (tx: Tx) => Promise<T>) {
+        await expect(
+          test.db.transaction(async (tx) => {
+            await fn(tx);
+            throw new Error('retry');
+          }),
+        ).rejects.toThrow('retry');
+        return test.db.transaction(fn);
+      },
+    };
+    const result = await outbox.transaction(db, (_, enqueue) =>
+      enqueue(email, { payload: 'a', dedupeKey: 'a' }),
+    );
+    expect(mail.sent).toEqual([{ v: 1, type: 'nudge', ids: [idOf(result)] }]);
+  });
+
+  it('forgets only nudges rolled back to a nested savepoint', async () => {
+    const mail = recordingQueue();
+    const outbox = createOutbox({
+      jobs: [email],
+      connect: test.connect,
+      queue: { mail: mail.queue },
+    });
+    const kept = await outbox.transaction(test.db, async (tx, enqueue) => {
+      const first = await enqueue(email, { payload: 'a', dedupeKey: 'first' });
+      await expect(
+        tx.transaction(async () => {
+          await enqueue(email, { payload: 'b', dedupeKey: 'rolled-back' });
+          throw new Error('cancel step');
+        }),
+      ).rejects.toThrow('cancel step');
+      const last = await enqueue(email, { payload: 'c', dedupeKey: 'last' });
+      return [idOf(first), idOf(last)];
+    });
+    expect(mail.sent).toEqual([{ v: 1, type: 'nudge', ids: kept }]);
+  });
+
+  it('keeps parent enqueues separate from unfinished savepoints', async () => {
+    const outbox = createOutbox({ jobs: [email], connect: test.connect });
+    const request = { payload: 'a', dedupeKey: 'parent' };
+    await outbox.transaction(test.db, async (tx, enqueue) => {
+      const first = enqueue(email, request);
+      await expect(tx.transaction(async () => {})).rejects.toThrow(/await all scoped enqueues/);
+      await first;
+      await expect(
+        tx.transaction(async () => {
+          void enqueue(email, { ...request, dedupeKey: 'child' });
+        }),
+      ).rejects.toThrow(/await all scoped enqueues/);
+    });
+    await expect(
+      outbox.transaction(test.db, async (tx, enqueue) => {
+        await enqueue(email, { ...request, dedupeKey: 'rolled-back' });
+        void tx.transaction(async () => {});
+      }),
+    ).rejects.toThrow(/await the current savepoint/);
+    const { rows } = await test.db.execute(sql`SELECT dedupe_key FROM outbox.job`);
+    expect(rows).toEqual([{ dedupe_key: 'parent' }]);
+  });
+
+  it('bounds notification time across delay groups and manual nudge chunks', async () => {
+    const clock = createTestClock();
+    const sent: unknown[] = [];
+    const outbox = createOutbox({
+      jobs: [email],
+      connect: test.connect,
+      clock,
+      operationTimeoutMs: 1000,
+      queue: {
+        mail: {
+          send: async (body) => {
+            sent.push(body);
+            clock.advance(600);
+            throw new Error('queue unavailable');
+          },
+        },
+      },
+    });
+    const jobs = await outbox.transaction(test.db, async (_, enqueue) => {
+      const created = [];
+      for (let i = 0; i < 5; i++) {
+        const result = await enqueue(email, {
+          payload: 'x',
+          dedupeKey: String(i),
+          delayMs: i * 1000,
+        });
+        created.push({ id: idOf(result), kind: email.kind });
+      }
+      return created;
+    });
+    expect(sent).toHaveLength(2);
+    expect(await status(jobs[4]!.id)).toBe('pending');
+    sent.length = 0;
+    await outbox.nudge(Array.from({ length: 350 }, (_, i) => jobs[i % jobs.length]!));
+    expect(sent).toHaveLength(2);
+  });
+
+  it('rejects lossy identity keys before they can alias another tenant or job', async () => {
+    const outbox = createOutbox({ jobs: [email], connect: test.connect, strictEnqueue: true });
+    const good = { payload: 'a', dedupeKey: 'key\ufffd', tenantKey: 't\ufffd' };
+    const valid = await outbox.enqueue(test.db, email, good);
+    for (const key of ['key\ud83d', 'key\udc00', 'key\0']) {
+      await expect(outbox.enqueue(test.db, email, { ...good, dedupeKey: key })).rejects.toThrow(
+        /dedupeKey/,
+      );
+      await expect(outbox.enqueue(test.db, email, { ...good, tenantKey: key })).rejects.toThrow(
+        /tenantKey/,
+      );
+      await expect(
+        outbox.cancel({ dedupeKey: key, tenantKey: good.tenantKey }, 'stop'),
+      ).rejects.toThrow(/dedupeKey/);
+    }
+    await expect(outbox.eraseTenant('t\ud83d')).rejects.toThrow(/tenantKey/);
+    await expect(outbox.cancel({ id: valid.id }, 'stop', { tenantKey: 't\ud83d' })).rejects.toThrow(
+      /tenantKey/,
+    );
+    expect(await status(valid.id)).toBe('pending');
+    await expect(
+      outbox.enqueue(test.db, email, { ...good, dedupeKey: 'key\ud83d\udc4b' }),
+    ).resolves.toMatchObject({ status: 'created' });
   });
 
   it('nudges nothing and keeps nothing when the work throws', async () => {
@@ -289,6 +538,16 @@ describe('deps typing', () => {
   });
 
   it('requires every job’s deps at once', () => {
+    // @ts-expect-error a plain job cannot make mailer optional
+    createOutbox({ jobs: [needsMailer, noDeps], connect: test.connect });
+    // @ts-expect-error a plain job cannot erase the required service type
+    createOutbox({ jobs: [noDeps, needsMailer], connect: test.connect, deps: { mailer: 123 } });
+    createOutbox({
+      jobs: [needsClock, noDeps, needsMailer],
+      connect: test.connect,
+      // @ts-expect-error both services are required even with a plain job
+      deps: { mailer },
+    });
     // @ts-expect-error needs-clock's `now` is missing
     createOutbox({ jobs: [needsMailer, needsClock], connect: test.connect, deps: { mailer } });
 
@@ -297,6 +556,42 @@ describe('deps typing', () => {
       connect: test.connect,
       deps: { mailer, now: () => 0 },
     });
+  });
+
+  it('allows either dependency variant while requiring the other jobs’ services', () => {
+    type Delivery = { mode: 'send'; mailer: Mailer } | { mode: 'record'; sent: string[] };
+    const deliver = defineJobFor<Delivery>()({
+      kind: 'deliver',
+      timeoutMs: 1_000,
+      payload: z.string(),
+      handle: async (to, { deps }) => {
+        if (deps.mode === 'send') await deps.mailer.send(to);
+        else deps.sent.push(to);
+        return ok();
+      },
+    });
+    const options = { jobs: [deliver, noDeps, needsClock], connect: test.connect };
+
+    createOutbox({ ...options, deps: { mode: 'send', mailer, now: Date.now } });
+    createOutbox({ ...options, deps: { mode: 'record', sent: [], now: Date.now } });
+    // @ts-expect-error a union of alternatives is still required
+    createOutbox({ jobs: [deliver], connect: test.connect });
+    // @ts-expect-error the selected variant requires a mailer
+    createOutbox({ ...options, deps: { mode: 'send', now: Date.now } });
+    // @ts-expect-error both variants must also satisfy needsClock
+    createOutbox({ ...options, deps: { mode: 'record', sent: [] } });
+  });
+
+  it('rejects mutually exclusive job requirements', () => {
+    const input = { timeoutMs: 1_000, payload: z.string(), handle: async () => ok() };
+    const a = defineJobFor<{ mode: 'a' }>()({ kind: 'a', ...input });
+    const b = defineJobFor<{ mode: 'b' }>()({ kind: 'b', ...input });
+    const options = { jobs: [a, b], connect: test.connect };
+
+    // @ts-expect-error incompatible modes cannot be satisfied by omitting deps
+    createOutbox(options);
+    // @ts-expect-error satisfying one job is insufficient
+    createOutbox({ ...options, deps: { mode: 'a' } });
   });
 
   it('keeps deps optional when no job declares any', () => {

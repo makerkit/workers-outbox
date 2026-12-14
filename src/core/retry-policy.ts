@@ -109,8 +109,9 @@ export function resolveRetryPolicy(input: RetryPolicyInput = {}): RetryPolicy {
 }
 
 function splitPerCode(input: Record<string, CodeRuleInput>) {
-  const perCode: Record<string, number> = {};
-  const codes: Record<string, CodeRule> = {};
+  // Provider codes are opaque, including a literal "__proto__".
+  const perCode: Record<string, number> = Object.create(null);
+  const codes: Record<string, CodeRule> = Object.create(null);
 
   for (const [code, entry] of Object.entries(input)) {
     if (code === RESERVED_CRASH_CODE) {

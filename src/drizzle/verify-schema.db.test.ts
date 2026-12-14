@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { OUTBOX_MIGRATIONS, OUTBOX_PERFORMANCE_MIGRATION } from '../sql';
 import {
   createOutboxTestDatabase,
   type OutboxTestDatabase,
@@ -20,6 +21,37 @@ describe('verifyOutboxSchema', () => {
 
   it('reports no drift on a database built from the shipped migrations', async () => {
     expect(await verifyOutboxSchema(testDb.db)).toEqual([]);
+  });
+
+  it('keeps performance indexes opt-in and supports partially indexed databases and reruns', async () => {
+    expect(OUTBOX_MIGRATIONS.map(({ id }) => id)).toEqual(['0001_init']);
+    const initial = await readOutboxCatalog(testDb.db);
+    const optional = ['job_created_idx', 'job_recovery_idx', 'job_kind_due_idx'];
+    expect(initial.indexes.filter(({ name }) => optional.includes(name))).toEqual([]);
+    await testDb.client.exec(
+      `INSERT INTO outbox.job(id,kind,dedupe_key,payload) VALUES (gen_random_uuid(),'existing','old','{}')`,
+    );
+    await testDb.client.exec('CREATE INDEX job_created_idx ON outbox.job (created_at, id)');
+    for (let pass = 0; pass < 2; pass++) {
+      for (const statement of OUTBOX_PERFORMANCE_MIGRATION.statements) {
+        await testDb.client.exec(statement);
+      }
+    }
+    expect(await verifyOutboxSchema(testDb.db)).toEqual([]);
+    const { indexes } = await readOutboxCatalog(testDb.db);
+    expect(indexes).toHaveLength(initial.indexes.length + optional.length);
+    expect(indexes.find((index) => index.name === 'job_created_idx')?.definition).toContain(
+      'btree (created_at, id)',
+    );
+    expect(indexes.find((index) => index.name === 'job_kind_due_idx')?.definition).toContain(
+      'btree (kind, COALESCE(next_attempt_at, available_at), created_at, id)',
+    );
+    expect(indexes.find((index) => index.name === 'job_recovery_idx')?.definition).toContain(
+      'btree (GREATEST(leased_until, updated_at), leased_until, id)',
+    );
+    expect((await testDb.client.query('SELECT dedupe_key FROM outbox.job')).rows).toEqual([
+      { dedupe_key: 'old' },
+    ]);
   });
 
   // port: job-outbox-claim-indexes.schema.db:73
@@ -88,6 +120,7 @@ describe('verifyOutboxSchema', () => {
       'btree (tenant_key) WHERE (tenant_key IS NOT NULL)',
     );
     expect(definition('job_status_created_idx')).toBe('btree (status, created_at, id)');
+    expect(definition('job_created_idx')).toBeUndefined();
   });
 
   it.each(['job_pending_kind_idx', 'job_retrying_kind_idx', 'job_status_created_idx'])(
