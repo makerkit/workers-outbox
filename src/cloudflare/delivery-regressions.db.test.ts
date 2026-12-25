@@ -242,12 +242,14 @@ describe.each(testDrivers())('delivery on $name', ({ create }) => {
     for (const job of jobs) {
       await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey: job.kind });
     }
+    // The lane also gets a drain message; the rotation is about the handoff's nudges.
+    const nudges = () => healthy.sent.filter(({ message }) => message.type === 'nudge');
     const tick = createScheduledHandler(() => outbox, { invocationBudgetMs: 40_000 });
     await tick({}, {}, {});
-    expect(healthy.sent).toHaveLength(0);
+    expect(nudges()).toHaveLength(0);
     clock.advance(300_000);
     await tick({}, {}, {});
-    expect(healthy.sent).toHaveLength(1);
+    expect(nudges()).toHaveLength(1);
   });
 
   it('tries later routes after a failed listing and still reports the handoff failure', async () => {

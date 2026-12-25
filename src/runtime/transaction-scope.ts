@@ -1,6 +1,6 @@
 import type { AnyJob } from '../core/define-job';
 import type { SqlRunner } from '../drizzle/catalog';
-import type { Outbox, ScopedEnqueue } from './create-outbox';
+import type { EnqueueResult, Outbox, ScopedEnqueue, ScopedEnqueueMany } from './create-outbox';
 import type { Clock } from './types';
 
 import { MAX_QUEUE_DELAY_SECONDS } from './types';
@@ -68,7 +68,7 @@ function observe<T>(operation: Promise<T>) {
 /** Each invocation of a retrying decorator gets its own collector. */
 export async function collectEnqueues<J extends readonly AnyJob[], Tx extends SqlRunner, R>(
   tx: Tx,
-  work: (tx: Tx, enqueue: ScopedEnqueue<J>) => Promise<R>,
+  work: (tx: Tx, enqueue: ScopedEnqueue<J>, enqueueMany: ScopedEnqueueMany<J>) => Promise<R>,
   outbox: Outbox<J>,
   clock: Clock,
 ): Promise<Collected<R>> {
@@ -77,33 +77,53 @@ export async function collectEnqueues<J extends readonly AnyJob[], Tx extends Sq
   let current: EnqueueScope | undefined;
   let cleanupFailure: Error | undefined;
 
-  const collect: ScopedEnqueue<J> = async (job, request) => {
+  const count = (row: EnqueueResult, delay: number | undefined) => {
+    if (row.status === 'created') {
+      tally.created++;
+      const delayMs = Number.isFinite(delay) ? Math.max(0, delay!) : 0;
+      if (delayMs <= MAX_QUEUE_DELAY_SECONDS * 1_000) {
+        pending.push({ id: row.id, kind: row.kind, wakeAt: clock.nowMs() + delayMs });
+      }
+    } else if (row.status === 'exists') {
+      tally.existing++;
+    } else {
+      tally.rejected++;
+    }
+  };
+
+  const inScope = async <T>(insert: (scope: EnqueueScope) => Promise<T>) => {
     const scope = current;
     if (!scope) throw new Error('outbox.enqueue: transaction callback has finished');
     scope.assertOpen();
     scope.enqueuing++;
     try {
-      const delay = request.delayMs;
-      const row = await outbox.enqueue(scope, job, request);
-      scope.assertOpen();
-      if (row.status === 'created') {
-        tally.created++;
-        const delayMs = Number.isFinite(delay) ? Math.max(0, delay!) : 0;
-        if (delayMs <= MAX_QUEUE_DELAY_SECONDS * 1_000) {
-          pending.push({ id: row.id, kind: row.kind, wakeAt: clock.nowMs() + delayMs });
-        }
-      } else if (row.status === 'exists') {
-        tally.existing++;
-      } else {
-        tally.rejected++;
-      }
-      return row;
+      return await insert(scope);
     } finally {
       scope.enqueuing--;
     }
   };
 
-  const enqueue: ScopedEnqueue<J> = (job, request) => observe(collect(job, request));
+  const enqueue: ScopedEnqueue<J> = (job, request) =>
+    observe(
+      inScope(async (scope) => {
+        const delay = request.delayMs;
+        const row = await outbox.enqueue(scope, job, request);
+        scope.assertOpen();
+        count(row, delay);
+        return row;
+      }),
+    );
+
+  const enqueueMany: ScopedEnqueueMany<J> = (job, requests) =>
+    observe(
+      inScope(async (scope) => {
+        const delays = requests.map((request) => request.delayMs);
+        const rows = await outbox.enqueueMany(scope, job, requests);
+        scope.assertOpen();
+        for (const [index, row] of rows.entries()) count(row, delays[index]);
+        return rows;
+      }),
+    );
 
   async function savepoint(
     scope: EnqueueScope,
@@ -172,6 +192,6 @@ export async function collectEnqueues<J extends readonly AnyJob[], Tx extends Sq
     }
   }
 
-  const result = await run(tx, (tracked) => work(tracked, enqueue));
+  const result = await run(tx, (tracked) => work(tracked, enqueue, enqueueMany));
   return { result, pending, tally };
 }

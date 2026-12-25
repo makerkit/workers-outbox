@@ -13,6 +13,7 @@ import {
   deleteFinishedJobs,
   deleteTenantJobs,
   insertJob,
+  insertJobs,
   listExpiredLeases,
   listJobs,
   markRecoveryAttempt,
@@ -249,10 +250,11 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
       const first = await driver.pool.connect();
       const second = await driver.pool.connect();
       try {
+        // Cancelled before the others exist, so the unordered batch meets its row version first.
         const oldest = await insertJob(driver.db, newJob({ tenantKey }), null);
-        await insertJob(driver.db, newJob({ tenantKey }), null);
-        await insertJob(driver.db, newJob({ tenantKey }), null);
         await cancelJob(driver.db, { ref: oldest, reason: 'stop', now: new Date(0) });
+        await insertJob(driver.db, newJob({ tenantKey }), null);
+        await insertJob(driver.db, newJob({ tenantKey }), null);
         const pid = (await second.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
         await first.query('BEGIN');
         expect(
@@ -271,6 +273,46 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
       } finally {
         first.release(true);
         second.release(true);
+      }
+    });
+
+    it('never deadlocks two bulk inserts of the same keys in opposite orders', async () => {
+      const keys = Array.from({ length: 1_200 }, (_, n) => `bulk:${n}`);
+      const bulk = async (order: readonly string[]) => {
+        const client = await driver.pool.connect();
+        try {
+          await client.query('BEGIN');
+          const inserted = await insertJobs(drizzle({ client }), {
+            kind: EMAIL.kind,
+            minVersionMs: null,
+            now: null,
+            jobs: order.map((dedupeKey) => ({
+              id: uuidv7(),
+              dedupeKey,
+              tenantKey: null,
+              correlationId: null,
+              delayMs: 0,
+              wire: { payload: 'null', metadata: '{}' },
+            })),
+          });
+          await client.query('COMMIT');
+          return new Map(order.map((key, i) => [key, inserted[i]!]));
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+      };
+      const runs = await Promise.all([
+        bulk(keys),
+        bulk(keys.toReversed()),
+        bulk([...keys.slice(600), ...keys.slice(0, 600)]),
+      ]);
+      for (const key of keys) {
+        const rows = runs.map((run) => run.get(key)!);
+        expect(new Set(rows.map((row) => row.id)).size).toBe(1);
+        expect(rows.filter((row) => row.created)).toHaveLength(1);
       }
     });
 
@@ -521,7 +563,102 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
             now: new Date(0),
           }),
         );
-        expect(plan).toMatch(/"Index Cond":"[^"]*COALESCE\(next_attempt_at, available_at\) <=/);
+        expect(plan).toMatch(/"Index Cond":"[^"]*kind = [^"]*available_at <=/);
+        expect(plan).toMatch(/"Index Cond":"[^"]*kind = [^"]*next_attempt_at <=/);
+        expect(seqScansJob(plan)).toBe(false);
+      });
+
+      it('claims past a deep backlog of kinds it cannot run without reading it', async () => {
+        await driver.pool.query(`
+          UPDATE outbox.job SET kind = 'removed', status = 'pending', next_attempt_at = NULL,
+            available_at = now() - interval '1 hour'`);
+        // The update's own dead index entries would dominate the count.
+        await driver.pool.query('VACUUM ANALYZE outbox.job');
+        const mine = await insertJob(driver.db, newJob(), null);
+        const client = await driver.pool.connect();
+        try {
+          await client.query('BEGIN');
+          const { runner, recorded } = recordingRunner(drizzle({ client }));
+          const claim = {
+            kinds: [EMAIL, RARE],
+            limit: 1,
+            trigger: 'sweep' as const,
+            leaseToken: uuidv7(),
+            now: null,
+          };
+          expect((await claimDue(runner, claim)).map((job) => job.id)).toEqual([mine.id]);
+          await client.query('ROLLBACK');
+          const { rows } = await client.query(
+            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${recorded[0]!.sql}`,
+            recorded[0]!.params,
+          );
+          const plan = rows[0]['QUERY PLAN'][0].Plan;
+          // The backlog alone fills hundreds of pages.
+          expect(plan['Shared Hit Blocks'] + plan['Shared Read Blocks']).toBeLessThan(100);
+        } finally {
+          client.release(true);
+        }
+      });
+
+      it('reads a few of the jobs that share one timestamp, not all of them', async () => {
+        await driver.pool.query(`
+          UPDATE outbox.job SET kind = '${EMAIL.kind}', status = 'pending', next_attempt_at = NULL,
+            available_at = date_trunc('hour', now()), created_at = date_trunc('hour', now())`);
+        await driver.pool.query('VACUUM ANALYZE outbox.job');
+        const client = await driver.pool.connect();
+        try {
+          await client.query('BEGIN');
+          const { runner, recorded } = recordingRunner(drizzle({ client }));
+          const kinds = [EMAIL, RARE];
+          expect(
+            await claimDue(runner, {
+              kinds,
+              limit: 1,
+              trigger: 'sweep',
+              leaseToken: uuidv7(),
+              now: null,
+            }),
+          ).toHaveLength(1);
+          await client.query('ROLLBACK');
+          const { rows } = await client.query(
+            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${recorded[0]!.sql}`,
+            recorded[0]!.params,
+          );
+          const plan = rows[0]['QUERY PLAN'][0].Plan;
+          expect(plan['Shared Hit Blocks'] + plan['Shared Read Blocks']).toBeLessThan(150);
+        } finally {
+          client.release(true);
+        }
+      });
+
+      it('still claims when other claimers hold every job in its window', async () => {
+        await driver.pool.query(`
+          UPDATE outbox.job SET kind = '${EMAIL.kind}', status = 'pending', next_attempt_at = NULL,
+            available_at = now() - random() * interval '1 day'`);
+        const client = await driver.pool.connect();
+        try {
+          const { rows } = await client.query(
+            `SELECT id FROM outbox.job WHERE kind = $1 AND status = 'pending' AND available_at <= now()
+             ORDER BY available_at, created_at, id LIMIT 41`,
+            [EMAIL.kind],
+          );
+          const ids = rows.map((row) => row.id);
+          await client.query('BEGIN');
+          await client.query('SELECT 1 FROM outbox.job WHERE id = ANY($1) FOR UPDATE', [
+            ids.slice(0, 40),
+          ]);
+          const claimed = await claimDue(driver.db, {
+            kinds: [EMAIL],
+            limit: 1,
+            trigger: 'sweep',
+            leaseToken: uuidv7(),
+            now: null,
+          });
+          expect(claimed.map((job) => job.id)).toEqual([ids[40]]);
+        } finally {
+          await client.query('ROLLBACK');
+          client.release();
+        }
       });
 
       it.each([null, 'tenant-a'])(
@@ -584,10 +721,8 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
             now: null,
           };
           const plan = await planOf((db) => claimDue(db, claim));
-          expect(plan).toContain('job_kind_due_idx');
-          expect(plan).toMatch(
-            /"Index Cond":"[^"]*kind = [^"]*COALESCE\(next_attempt_at, available_at\) <=/,
-          );
+          expect(plan).toContain('job_pending_kind_idx');
+          expect(plan).toMatch(/"Index Cond":"[^"]*kind = [^"]*available_at <=/);
           const mixed = await claimDue(driver.db, {
             ...claim,
             kinds: [EMAIL, { ...EMAIL, kind: 'other' }],
