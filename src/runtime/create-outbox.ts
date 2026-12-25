@@ -32,7 +32,12 @@ import {
   type Runtime,
   type TransitionHook,
 } from './runtime';
-import { collectEnqueues, type Collected, type PendingNudges } from './transaction-scope';
+import {
+  collectEnqueues,
+  type Collected,
+  type EnqueueMany,
+  type PendingNudges,
+} from './transaction-scope';
 import { systemClock, type Clock, type LaneConnection, type QueueSender } from './types';
 
 // Distribute over jobs, preserving alternatives within each job's own deps. Inferring
@@ -336,7 +341,9 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
     work: (tx: Tx, enqueue: ScopedEnqueue<J>, enqueueMany: ScopedEnqueueMany<J>) => Promise<R>,
   ): Promise<Collected<R>> =>
-    producerTransaction(db, (tx) => collectEnqueues(tx, work, outbox, clock));
+    producerTransaction(db, (tx) =>
+      collectEnqueues(tx, work, { enqueue: outbox.enqueue, enqueueMany }, clock),
+    );
 
   const notificationBudgetMs = Math.min(QUEUE_SEND_TIMEOUT_MS, operationTimeoutMs);
 
@@ -404,6 +411,7 @@ export function createOutbox<const J extends readonly AnyJob[]>(
 
   /** Everything `enqueue` checks before SQL. Throws on misuse, returns a refusal for bad data. */
   const prepare = async (
+    method: 'enqueue' | 'enqueueMany',
     job: AnyJob,
     request: EnqueueRequest<AnyJob>,
   ): Promise<{ row: Prepared } | { refusal: RefusedEnqueueResult }> => {
@@ -416,11 +424,11 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       metadata: inputMetadata,
     } = request;
     if (tenantKey === '') {
-      throw new Error('outbox.enqueue: tenantKey must be non-empty, or null for no tenant');
+      throw new Error(`outbox.${method}: tenantKey must be non-empty, or null for no tenant`);
     }
 
     if (dedupeKey.length === 0 || dedupeKey.length > MAX_DEDUPE_KEY_LENGTH) {
-      throw new Error(`outbox.enqueue: dedupeKey must be 1–${MAX_DEDUPE_KEY_LENGTH} characters`);
+      throw new Error(`outbox.${method}: dedupeKey must be 1–${MAX_DEDUPE_KEY_LENGTH} characters`);
     }
 
     // Caught here, not by PostgreSQL: a failed statement would abort the caller's transaction.
@@ -429,7 +437,7 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       (typeof delayMs !== 'number' || Number.isNaN(delayMs) || delayMs > MAX_DELAY_MS)
     ) {
       throw new Error(
-        `outbox.enqueue: delayMs must be a number of at most ${MAX_DELAY_MS} (10 years), got ${String(delayMs)}`,
+        `outbox.${method}: delayMs must be a number of at most ${MAX_DELAY_MS} (10 years), got ${String(delayMs)}`,
       );
     }
 
@@ -455,7 +463,7 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     const id = generateId();
 
     if (!isUuid(id)) {
-      throw new Error(`outbox.enqueue: generateId returned ${JSON.stringify(id)}, not a UUID`);
+      throw new Error(`outbox.${method}: generateId returned ${JSON.stringify(id)}, not a UUID`);
     }
 
     return {
@@ -483,17 +491,56 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     row: { id: string; kind: string; created: boolean },
   ): EnqueueResult => {
     if (row.kind !== job.kind) {
-      return refused(job.kind, {
+      return {
         status: 'dedupe_conflict',
         reason: 'kind',
         id: row.id,
         existingKind: row.kind,
-      });
+      };
     }
 
     emit({ type: 'enqueued', jobId: row.id, kind: row.kind, created: row.created });
 
     return { status: row.created ? 'created' : 'exists', id: row.id, kind: row.kind };
+  };
+
+  const enqueueMany: EnqueueMany = async (tx, job, requests, onInserted) => {
+    assertRegistered('enqueueMany', job);
+    const results: EnqueueResult[] = [];
+    const rows: Prepared[] = [];
+    const positions: number[] = [];
+
+    // Every request is checked before the first insert.
+    for (const [position, request] of [...requests].entries()) {
+      const prepared = await prepare('enqueueMany', job, request as EnqueueRequest<AnyJob>);
+
+      if ('refusal' in prepared) {
+        results[position] = refused(job.kind, prepared.refusal);
+      } else {
+        rows.push(prepared.row);
+        positions.push(position);
+      }
+    }
+
+    const inserted = await insertJobs(tx, {
+      kind: job.kind,
+      minVersionMs: version?.mineMs ?? null,
+      jobs: rows,
+      now: clock.dbNow(),
+    });
+    let conflict: RefusedEnqueueResult | undefined;
+
+    for (const [index, row] of inserted.entries()) {
+      const result = enqueued(job, row);
+      results[positions[index]!] = result;
+      if (result.status === 'dedupe_conflict') conflict ??= result;
+    }
+
+    // A strict caller may catch the refusal and still commit the rows that did go in.
+    onInserted?.(results);
+    if (conflict) refused(job.kind, conflict);
+
+    return results;
   };
 
   const outbox: Outbox<J> = {
@@ -504,13 +551,13 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       request: EnqueueRequest<T>,
     ): Promise<EnqueueResult> {
       assertRegistered('enqueue', job);
-      const prepared = await prepare(job, request as EnqueueRequest<AnyJob>);
+      const prepared = await prepare('enqueue', job, request as EnqueueRequest<AnyJob>);
 
       if ('refusal' in prepared) {
         return refused(job.kind, prepared.refusal);
       }
 
-      return enqueued(
+      const result = enqueued(
         job,
         await insertJob(
           tx,
@@ -518,43 +565,15 @@ export function createOutbox<const J extends readonly AnyJob[]>(
           clock.dbNow(),
         ),
       );
+
+      return result.status === 'dedupe_conflict' ? refused(job.kind, result) : result;
     },
 
-    async enqueueMany<T extends J[number]>(
+    enqueueMany: <T extends J[number]>(
       tx: SqlRunner,
       job: T,
       requests: readonly EnqueueRequest<T>[],
-    ): Promise<EnqueueResult[]> {
-      assertRegistered('enqueueMany', job);
-      const results: EnqueueResult[] = [];
-      const rows: Prepared[] = [];
-      const positions: number[] = [];
-
-      // Every request is checked before the first insert.
-      for (const [position, request] of [...requests].entries()) {
-        const prepared = await prepare(job, request as EnqueueRequest<AnyJob>);
-
-        if ('refusal' in prepared) {
-          results[position] = refused(job.kind, prepared.refusal);
-        } else {
-          rows.push(prepared.row);
-          positions.push(position);
-        }
-      }
-
-      const inserted = await insertJobs(tx, {
-        kind: job.kind,
-        minVersionMs: version?.mineMs ?? null,
-        jobs: rows,
-        now: clock.dbNow(),
-      });
-
-      for (const [index, row] of inserted.entries()) {
-        results[positions[index]!] = enqueued(job, row);
-      }
-
-      return results;
-    },
+    ): Promise<EnqueueResult[]> => enqueueMany(tx, job, requests),
 
     // Nudges only after the commit resolves: a rollback must never announce a job.
     async transaction<Tx extends SqlRunner, R>(

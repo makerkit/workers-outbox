@@ -414,24 +414,30 @@ export async function claimDue(db: SqlRunner, input: ClaimDueInput) {
 
   const window = input.limit + CLAIM_WINDOW;
   const eligible = sql`${tenantClause(sql`j.tenant_key`, input.tenantKey)}${versionClause(sql`j`, input.version)}`;
-  // `picked` checks again on the locked row version: another claimer may have settled it since.
+  // `picked` looks each candidate up by id alone, in order, and stops at `limit`. OFFSET 0 keeps the
+  // status and due checks outside: with them inside, and statistics from before a burst, PostgreSQL
+  // expects a nearly empty due index and reads all of it. Outside, they also see the locked row
+  // version, which another claimer may have settled since. An ORDER BY here would lock every
+  // candidate before the first one is taken.
   // The LEFT JOIN keeps one row when nothing was claimed, to tell "none due" from "all taken".
   const rows = await queryRows<Partial<ClaimedRow> & { candidates: number }>(
     db,
     sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t),
         k AS (SELECT * FROM ${kindsTable(claimable)}),
-        candidates AS (
+        candidates AS MATERIALIZED (
           SELECT c.id, c.due_at, c.created_at FROM ${dueByKind(sql`k`, window, eligible)}
           ORDER BY c.due_at, c.created_at, c.id
           LIMIT ${window}
         ),
         picked AS (
-          SELECT j.id FROM candidates c JOIN "outbox"."job" j ON j.id = c.id
-          WHERE j.status IN ('pending', 'retrying')
-            AND COALESCE(j.next_attempt_at, j.available_at) <= (SELECT t FROM clock)
-          ORDER BY c.due_at, c.created_at, c.id
+          SELECT locked.id FROM candidates c CROSS JOIN LATERAL (
+            SELECT j.id, j.status, COALESCE(j.next_attempt_at, j.available_at) AS due_at
+            FROM "outbox"."job" j WHERE j.id = c.id
+            OFFSET 0
+            FOR UPDATE SKIP LOCKED
+          ) locked
+          WHERE locked.status IN ('pending', 'retrying') AND locked.due_at <= (SELECT t FROM clock)
           LIMIT ${input.limit}
-          FOR UPDATE OF j SKIP LOCKED
         ),
         ${claimAndOpenAttempt(input.leaseToken, input.trigger)}
         SELECT seen.candidates, claimed.*

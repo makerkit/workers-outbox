@@ -212,6 +212,30 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
       ).rejects.toThrow(EnqueueRefusedError);
       expect(await count()).toBe(0);
     });
+
+    it('announces the rows a caller keeps after catching a strict conflict', async () => {
+      const { queue, calls } = batchingQueue();
+      const { outbox } = setup({ strictEnqueue: true, queue });
+      await insertJob(driver.db, newJob({ kind: 'foreign', dedupeKey: 'taken' }), null);
+      await outbox.transaction(db(), async (_tx, _enqueue, enqueueMany) => {
+        await expect(
+          enqueueMany(mail, [
+            { payload: null, dedupeKey: 'first' },
+            { payload: null, dedupeKey: 'taken' },
+            { payload: null, dedupeKey: 'last' },
+          ]),
+        ).rejects.toThrow(EnqueueRefusedError);
+      });
+      expect(await count()).toBe(3);
+      expect(calls.flat().flatMap((m) => m.body.ids)).toHaveLength(2);
+    });
+
+    it('names itself when misused', async () => {
+      const { outbox } = setup();
+      await expect(
+        outbox.enqueueMany(driver.db, mail, [{ payload: null, dedupeKey: '' }]),
+      ).rejects.toThrow(/outbox\.enqueueMany:/);
+    });
   });
 
   it.each([Number.NaN, Number.POSITIVE_INFINITY, 1e18, '5' as never])(
@@ -486,6 +510,9 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
     expect(() =>
       createScheduledHandler(() => outbox, { retention: { retiredKinds: [''] } }),
     ).toThrow(/retiredKinds/);
+    expect(() =>
+      createScheduledHandler(() => outbox, { retention: { retiredKinds: 'gone' as never } }),
+    ).toThrow(/retiredKinds/);
   });
 
   it('bounds what a handler can store as a code or a reason', async () => {
@@ -521,7 +548,7 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
   });
 
   describe('a session that dies before the handler starts', () => {
-    const run = async (connectFails: boolean) => {
+    const run = async (connectFails: boolean, connectDelayMs = 0) => {
       const faults = new SqlFaults();
       const lanes = laneConnector(driver, faults);
       const events = recordingEvents();
@@ -530,7 +557,7 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
       const job = defineJob({
         kind: 'clocked',
         payload: z.number(),
-        timeoutMs: 1_000,
+        timeoutMs: connectDelayMs > 0 ? 200 : 1_000,
         handle: async (_, ctx) => {
           await ctx.db.execute(sql`SELECT 1`);
           handled++;
@@ -541,6 +568,7 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
         jobs: [job],
         connect: async () => {
           connects++;
+          if (connects === 2) await new Promise((resolve) => setTimeout(resolve, connectDelayMs));
           if (connectFails && (connects === 2 || connects === 3)) throw connectionReset();
           return lanes.connect();
         },
@@ -564,6 +592,13 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
       expect(t.handled).toBe(1);
       expect(t.job.status).toBe('succeeded');
       expect(t.report.errored).toBe(0);
+    });
+
+    it('gives the job back uncharged when the replacement takes the whole timeout', async () => {
+      const t = await run(false, 600);
+      expect(t.handled).toBe(0);
+      expect(t.job).toMatchObject({ status: 'retrying', spentAttempts: 0 });
+      expect(t.events.of('infra_error')).toMatchObject([{ operation: 'run_job', transient: true }]);
     });
 
     it('gives the job back uncharged when there is none, instead of leaving it leased', async () => {

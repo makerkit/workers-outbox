@@ -578,6 +578,8 @@ export function createRuntime(config: RuntimeConfig) {
         report,
         { thrown: false, recovered: false, trigger },
         startSettlement(leaseEndsAtMs, deadlineAt),
+        // A reconnect may still be in flight: it must not hand its session to this settlement.
+        true,
       );
 
       return;
@@ -1720,43 +1722,49 @@ export function createRuntime(config: RuntimeConfig) {
   }
 
   /**
-   * Starts a lane's drain messages from the cron, unless they are already running: each one sends
-   * its own successor, so a second start per tick would multiply them for as long as work remains.
-   * `unannounced` counts only jobs with no recent handoff, whose nudge is probably still queued.
+   * Starts drain messages from the cron for every lane with a backlog, unless they are already
+   * running: each one sends its own successor, so another start per tick would multiply them for as
+   * long as work remains. A message still waiting in its queue can't be seen; the consumer merges
+   * the chains that causes. `unannounced` counts only jobs with no recent handoff, whose nudge is
+   * probably still queued. Returns whether it started any.
    */
-  async function startDrain(
-    lane: string,
-    options: { deadlineAt?: number; unannounced?: boolean } = {},
-  ) {
+  async function startDrains(options: { deadlineAt?: number; unannounced?: boolean } = {}) {
     const deadlineAt = phaseDeadline(options);
-    const kinds = kindFilter(Number.POSITIVE_INFINITY, { lane });
-    const state = await onOneLane('backlog check', deadlineAt, async (db) => {
-      const due = await hasDueJobs(db, {
-        ...gate,
-        kinds,
-        now: clock.dbNow(),
-        ...(options.unannounced ? { nudgeCooldownMs: HANDOFF_COOLDOWN_MS } : {}),
-      });
-      if (!due) return 'idle';
-      if (!queueFor(lane)) return 'waiting';
-      const active = await hasActiveDrain(db, {
-        kinds: kinds.map((k) => k.kind),
-        windowMs: DRAIN_ACTIVE_MS,
-        now: clock.dbNow(),
-      });
+    const waiting: string[] = [];
 
-      return active ? 'draining' : 'waiting';
+    await onOneLane('backlog check', deadlineAt, async (db) => {
+      for (const lane of registry.lanes()) {
+        const kinds = kindFilter(Number.POSITIVE_INFINITY, { lane });
+        const due = await hasDueJobs(db, {
+          ...gate,
+          kinds,
+          now: clock.dbNow(),
+          ...(options.unannounced ? { nudgeCooldownMs: HANDOFF_COOLDOWN_MS } : {}),
+        });
+        if (!due) continue;
+
+        const active =
+          queueFor(lane) !== undefined &&
+          (await hasActiveDrain(db, {
+            kinds: kinds.map((k) => k.kind),
+            windowMs: DRAIN_ACTIVE_MS,
+            now: clock.dbNow(),
+          }));
+
+        if (active) {
+          emit({ type: 'continuation_skipped', lane, reason: 'already_draining' });
+        } else {
+          waiting.push(lane);
+        }
+      }
     });
 
-    if (state === 'idle') return false;
-
-    if (state === 'draining') {
-      emit({ type: 'continuation_skipped', lane, reason: 'already_draining' });
-
-      return false;
+    let started = false;
+    for (const lane of waiting) {
+      if (await continueDrain(lane, options)) started = true;
     }
 
-    return continueDrain(lane, options);
+    return started;
   }
 
   async function continueDrain(lane = 'default', options: { deadlineAt?: number } = {}) {
@@ -1811,7 +1819,7 @@ export function createRuntime(config: RuntimeConfig) {
     hasBacklog,
     monitorBacklog,
     continueDrain,
-    startDrain,
+    startDrains,
     registeredKinds,
     leasesOf: (lane: string) => kindFilter(Infinity, { lane }).map((k) => k.leaseMs),
     version: config.version,

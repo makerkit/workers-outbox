@@ -71,21 +71,18 @@ describe.each(testDrivers())('backlog without nudges on $name', ({ create }) => 
     const consume = createQueueHandler(() => outbox, options.consumer);
     const retried: OutboxMessage[] = [];
     /** Delivers the messages in flight, once each. Returns how many there were. */
-    const deliver = async () => {
-      const batch = sent.splice(0);
-      for (const { message } of batch) {
-        await consume(
-          {
-            queue: 'outbox',
-            messages: [
-              { body: message, attempts: 1, ack() {}, retry: () => void retried.push(message) },
-            ],
-          },
-          {},
-          {},
-        );
+    const deliver = async ({ together = false } = {}) => {
+      const inFlight = sent.splice(0).map(({ message }) => ({
+        body: message,
+        attempts: 1,
+        ack() {},
+        retry: () => void retried.push(message),
+      }));
+      const batches = together ? [inFlight] : inFlight.map((message) => [message]);
+      for (const messages of batches) {
+        await consume({ queue: 'outbox', messages }, {}, {});
       }
-      return batch.length;
+      return inFlight.length;
     };
     const statuses = () =>
       queryRows<{ status: string; count: number }>(
@@ -155,6 +152,47 @@ describe.each(testDrivers())('backlog without nudges on $name', ({ create }) => 
     expect(t.events.of('continuation_skipped')).toMatchObject(
       Array(5).fill({ lane: 'default', reason: 'already_draining' }),
     );
+  });
+
+  it('merges the chains that piled up in an undelivered queue', async () => {
+    const t = await setup({ timeoutMs: 1_000, jobs: 900 });
+    for (let i = 0; i < 4; i++) {
+      await t.tick({}, {}, {});
+      t.clock.advance(60_000);
+    }
+    expect(drains(t.sent)).toBe(4);
+    const done = t.ran.length;
+    expect(await t.deliver({ together: true })).toBe(4);
+
+    expect(drains(t.sent)).toBe(1);
+    expect(t.ran).toHaveLength(done + 50);
+    for (let hop = 0; hop < 30 && (await t.deliver()) > 0; hop++);
+    expect(await t.statuses()).toEqual([{ status: 'succeeded', count: 900 }]);
+  });
+
+  it('opens no connection per lane to find out there is nothing to do', async () => {
+    let connects = 0;
+    const base = laneConnector(driver);
+    const jobs = ['a', 'b', 'c', 'd'].map((lane) =>
+      defineJob({
+        kind: lane,
+        lane,
+        payload: z.number(),
+        timeoutMs: 1_000,
+        handle: async () => ok(),
+      }),
+    );
+    const { queue } = recordingQueue();
+    const outbox = createOutbox({
+      jobs,
+      queue: { a: queue, b: queue, c: queue, d: queue },
+      connect: async () => {
+        connects++;
+        return base.connect();
+      },
+    });
+    await createScheduledHandler(() => outbox)({}, {}, {});
+    expect(connects).toBeLessThanOrEqual(5);
   });
 
   it('starts a new chain once the last one was lost', async () => {

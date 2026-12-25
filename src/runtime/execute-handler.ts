@@ -88,6 +88,8 @@ export async function executeHandler(input: {
   // Deployed Workers freeze both JavaScript clocks between I/O events. A timer
   // microtask alone cannot measure CPU spent validating or running the handler.
   const workersClock = 'WebSocketPair' in globalThis;
+  /** Set while a dead session keeps the handler from starting. */
+  let lostSession: { error: unknown } | undefined;
   const refreshClock = (db: OutboxDb) => db.execute(sql`SELECT clock_timestamp()`);
   // A clock check belongs to the timed attempt. When its session is gone, measure on a fresh one
   // under the same timer, with one retry for a transiently unavailable replacement. Returns the
@@ -98,6 +100,7 @@ export async function executeHandler(input: {
       return undefined;
     } catch (error) {
       if (hasExpired()) return undefined;
+      if (toHandler) lostSession = { error };
       if (!input.replaceDb) throw error;
 
       for (let attempt = 0; !hasExpired(); attempt++) {
@@ -141,6 +144,7 @@ export async function executeHandler(input: {
         handlerDb = lend(fresh);
         sessionDb = fresh;
         ctx = { ...ctx, db: handlerDb.db };
+        lostSession = undefined;
       }
     }
     if (hasExpired()) {
@@ -189,6 +193,9 @@ export async function executeHandler(input: {
       ),
       input.clock.sleep(job.graceMs).then(() => false),
     ]);
+
+    // The whole attempt went into reconnecting: that is the database's timeout, not the handler's.
+    if (lostSession) throw new HandlerNotStartedError((lostSession as { error: unknown }).error);
 
     return { outcome: { type: 'timeout' }, runaway: !unwound };
   }

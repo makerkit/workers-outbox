@@ -1,11 +1,25 @@
 import type { AnyJob } from '../core/define-job';
 import type { SqlRunner } from '../drizzle/catalog';
-import type { EnqueueResult, Outbox, ScopedEnqueue, ScopedEnqueueMany } from './create-outbox';
+import type {
+  EnqueueRequest,
+  EnqueueResult,
+  Outbox,
+  ScopedEnqueue,
+  ScopedEnqueueMany,
+} from './create-outbox';
 import type { Clock } from './types';
 
 import { MAX_QUEUE_DELAY_SECONDS } from './types';
 
 export type PendingNudges = { id: string; kind: string; wakeAt: number }[];
+
+/** `outbox.enqueueMany`; `onInserted` sees the results even when a strict outbox then throws. */
+export type EnqueueMany = <T extends AnyJob>(
+  tx: SqlRunner,
+  job: T,
+  requests: readonly EnqueueRequest<T>[],
+  onInserted?: (results: EnqueueResult[]) => void,
+) => Promise<EnqueueResult[]>;
 
 export interface Collected<R> {
   result: R;
@@ -69,7 +83,7 @@ function observe<T>(operation: Promise<T>) {
 export async function collectEnqueues<J extends readonly AnyJob[], Tx extends SqlRunner, R>(
   tx: Tx,
   work: (tx: Tx, enqueue: ScopedEnqueue<J>, enqueueMany: ScopedEnqueueMany<J>) => Promise<R>,
-  outbox: Outbox<J>,
+  outbox: { enqueue: Outbox<J>['enqueue']; enqueueMany: EnqueueMany },
   clock: Clock,
 ): Promise<Collected<R>> {
   const pending: PendingNudges = [];
@@ -118,10 +132,10 @@ export async function collectEnqueues<J extends readonly AnyJob[], Tx extends Sq
     observe(
       inScope(async (scope) => {
         const delays = requests.map((request) => request.delayMs);
-        const rows = await outbox.enqueueMany(scope, job, requests);
-        scope.assertOpen();
-        for (const [index, row] of rows.entries()) count(row, delays[index]);
-        return rows;
+        return outbox.enqueueMany(scope, job, requests, (results) => {
+          scope.assertOpen();
+          for (const [index, result] of results.entries()) count(result, delays[index]);
+        });
       }),
     );
 

@@ -631,6 +631,49 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
         }
       });
 
+      it.each(['pending', 'retrying'])(
+        'reads a few %s jobs of a burst the statistics have not seen',
+        async (status) => {
+          const client = await driver.pool.connect();
+          try {
+            await client.query('ALTER TABLE outbox.job SET (autovacuum_enabled = false)');
+            await client.query(`
+              UPDATE outbox.job SET kind = '${EMAIL.kind}', status = 'succeeded',
+                next_attempt_at = NULL, finished_at = now()`);
+            await client.query('VACUUM ANALYZE outbox.job');
+            await client.query(
+              `UPDATE outbox.job SET status = $1, finished_at = NULL,
+                 available_at = now() - random() * interval '1 day',
+                 next_attempt_at = CASE WHEN $1 = 'retrying' THEN now() - random() * interval '1 day' END`,
+              [status],
+            );
+            await client.query('BEGIN');
+            const { runner, recorded } = recordingRunner(drizzle({ client }));
+            const claimed = await claimDue(runner, {
+              kinds: [EMAIL, RARE],
+              limit: 1,
+              trigger: 'sweep',
+              leaseToken: uuidv7(),
+              now: null,
+            });
+            expect(claimed).toHaveLength(1);
+            await client.query('ROLLBACK');
+            const { rows } = await client.query(
+              `EXPLAIN (ANALYZE, FORMAT JSON) ${recorded[0]!.sql}`,
+              recorded[0]!.params,
+            );
+            type Node = { 'Actual Rows': number; 'Actual Loops': number; Plans?: Node[] };
+            const most = (node: Node): number =>
+              Math.max(node['Actual Rows'] * node['Actual Loops'], ...(node.Plans ?? []).map(most));
+            expect(most(rows[0]['QUERY PLAN'][0].Plan)).toBeLessThan(100);
+          } finally {
+            await client.query('ROLLBACK');
+            await client.query('ALTER TABLE outbox.job RESET (autovacuum_enabled)');
+            client.release();
+          }
+        },
+      );
+
       it('still claims when other claimers hold every job in its window', async () => {
         await driver.pool.query(`
           UPDATE outbox.job SET kind = '${EMAIL.kind}', status = 'pending', next_attempt_at = NULL,

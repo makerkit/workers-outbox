@@ -127,6 +127,9 @@ export function createQueueHandler<Env, Ctx = unknown>(
       ),
     });
 
+    // Set once this batch has sent its lane's next drain message.
+    let successorSent = false;
+
     for (const message of batch.messages) {
       const decoded = decodeMessage(message.body);
 
@@ -160,6 +163,9 @@ export function createQueueHandler<Env, Ctx = unknown>(
               versionRedirect: body.versionRedirect ?? 0,
             },
           );
+        } else if (successorSent) {
+          // Two chains met in one batch: the successor already covers this one's work.
+          runtime.emit({ type: 'continuation_skipped', lane, reason: 'already_draining' });
         } else {
           const budget = within(drainBudget);
           const report = emptyReport();
@@ -186,7 +192,7 @@ export function createQueueHandler<Env, Ctx = unknown>(
             freshDrainFits && budget.deadlineMs < drainBudget.deadlineMs && report.reachedDeadline;
 
           if ((progressed || starved) && (await runtime.hasBacklog({ lane }, { deadlineAt }))) {
-            await runtime.continueDrain(lane, { deadlineAt });
+            successorSent = await runtime.continueDrain(lane, { deadlineAt });
           }
         }
 

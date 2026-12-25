@@ -138,10 +138,15 @@ export function createScheduledHandler<Env, Ctx = unknown>(
     terminalRetentionMs: options.retention?.terminalRetentionMs ?? DEFAULT_TERMINAL_RETENTION_MS,
     batch: options.retention?.batch ?? 1_000,
     maxBatches: options.retention?.maxBatches ?? 10,
-    retiredKinds: [...(options.retention?.retiredKinds ?? [])],
+    retiredKinds: options.retention?.retiredKinds ?? [],
   };
-  if (retention.retiredKinds.some((kind) => typeof kind !== 'string' || kind === '')) {
-    throw new Error('createScheduledHandler: retention.retiredKinds must be non-empty strings');
+  if (
+    !Array.isArray(retention.retiredKinds) ||
+    retention.retiredKinds.some((kind) => typeof kind !== 'string' || kind === '')
+  ) {
+    throw new Error(
+      'createScheduledHandler: retention.retiredKinds must be an array of non-empty strings',
+    );
   }
   for (const field of ['succeededRetentionMs', 'terminalRetentionMs'] as const) {
     if (!Number.isSafeInteger(retention[field]) || retention[field] < 0) {
@@ -278,12 +283,10 @@ export function createScheduledHandler<Env, Ctx = unknown>(
     // A sweep that only hit errors starts nothing. One that had nothing it could run may still
     // leave more long jobs than the handoff announced: a drain message has the time for them.
     if (progressed || (budget.maxJobs > 0 && report.errored === 0)) {
-      for (const lane of runtime.lanes()) {
-        const started = await phase('drain', () =>
-          runtime.startDrain(lane, { ...within, unannounced: !progressed }),
-        );
-        continued ||= started ?? false;
-      }
+      continued =
+        (await phase('drain', () =>
+          runtime.startDrains({ ...within, unannounced: !progressed }),
+        )) ?? false;
     }
 
     if (options.backlog) {

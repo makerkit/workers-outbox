@@ -27,7 +27,7 @@ import { createScheduledHandler, DEFAULT_SWEEP_BUDGET } from './scheduled-handle
 // The lock-free check for a lost lease also tests expiry. Only inject a peer
 // settlement after listing the page, never again during that follow-up check.
 const LIST_EXPIRED = /AS rotated[\s\S]*status = 'processing' AND leased_until </;
-const CLAIM_DUE = /candidates AS \(/;
+const CLAIM_DUE = /candidates AS /;
 const CLEANUP = /doomed AS/;
 
 describe.each(testDrivers())('scheduled handler on $name', ({ create }) => {

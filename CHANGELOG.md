@@ -4,7 +4,7 @@
 
 ### Upgrade notes
 
-- **No database migration is required.** The optional `job_kind_due_idx` no longer serves claims. You can drop it.
+- **No database migration is required.** The optional `job_kind_due_idx` rarely serves claims now, so most installations can drop it.
 - The default `drainBudget` deadline is now 45 s plus the lane's longest lease (`timeoutMs + 35_000`), within the invocation, instead of a fixed 45 s. An explicit `drainBudget` is unchanged. Check that its deadline exceeds that lease, or drain messages cannot run the lane's longest jobs.
 - `enqueue` throws for a `delayMs` that is `NaN`, infinite or over 10 years. These used to fail in PostgreSQL and abort your transaction.
 - A `run` schedule may now take longer than `operationTimeoutMs`: up to its share of the scheduling window, at most 5 minutes. Set the schedule's `timeoutMs` to keep a shorter limit.
@@ -22,11 +22,11 @@
 ### Fixes
 
 - Drain messages run jobs with a `timeoutMs` of 10 seconds or more. Their lease never fit the fixed 45 s budget, so a backlog without nudges moved only 50 jobs per cron tick. Cron also starts a drain for long jobs the sweep has no time for.
-- Cron no longer adds another chain of drain messages on every tick while a backlog remains.
+- Cron no longer adds another chain of drain messages on every tick while one is active, and chains that meet in one batch merge.
 - When one lane's connection fails, the sweep still reports and continues the work of the others, and a drain message continues instead of using up its queue retries.
 - Large fan-outs are announced through `sendBatch`, up to 5,000 jobs per call. Sequential sends ran out of the 10-second budget and left the rest to cron.
 - Claims, backlog checks and handoffs no longer scan due jobs of other kinds.
-- On Workers, a session that dies before the handler starts is replaced. If no connection is available the job is returned without spending an attempt or counting a crash.
+- On Workers, a session that dies before the handler starts is replaced. If none is available within the job's timeout, the job is returned without spending an attempt or counting a crash.
 - `eraseTenant` no longer re-sorts the tenant's jobs for every batch, or fails when the whole erasure outlasts `operationTimeoutMs`.
 - Enqueue inserts again when cleanup deletes the job holding its `dedupeKey` at the same moment.
 - Unpaired surrogates in error codes and cancellation reasons are replaced before storage, so error streaks compare correctly.
