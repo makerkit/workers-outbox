@@ -120,3 +120,16 @@ export const OUTBOX_PERFORMANCE_MIGRATION: OutboxMigration = {
     `CREATE INDEX IF NOT EXISTS "job_kind_due_idx" ON "outbox"."job" ("kind", COALESCE("next_attempt_at", "available_at"), "created_at", "id") WHERE "status" IN (${claimable})`,
   ],
 };
+
+/**
+ * Opt in after 0001_init, independently of 0002. Lets a claim step from one tenant with waiting jobs
+ * to the next, and read a tenant's oldest due job, without scanning a large tenant's backlog.
+ * No claim uses it yet: until tenant fairness ships it only adds write cost.
+ */
+export const OUTBOX_FAIRNESS_MIGRATION: OutboxMigration = {
+  id: '0003_tenant_fairness',
+  statements: [
+    // `kind` leads so another lane's backlog is never scanned. Untenanted jobs share the '' key.
+    `CREATE INDEX IF NOT EXISTS "job_fair_due_idx" ON "outbox"."job" ("kind", COALESCE("tenant_key", ''), COALESCE("next_attempt_at", "available_at"), "created_at", "id") WHERE "status" IN (${claimable})`,
+  ],
+};

@@ -15,10 +15,20 @@ export type SchemaDrift =
   | { type: 'invalid_index'; table: string; name: string }
   | { type: 'unsupported_version'; minimum: number; actual: number };
 
+export interface VerifyOutboxSchemaOptions {
+  /** Also require the index from `OUTBOX_FAIRNESS_MIGRATION`. Default `false`. */
+  fairness?: boolean;
+}
+
 const OUTBOX_TABLES = [outboxJob, outboxAttempt];
 
+const FAIRNESS_INDEXES = ['job_fair_due_idx'];
+
 /** Empty = matches. Compares columns and names, not index/CHECK bodies; extra objects aren't drift. */
-export async function verifyOutboxSchema(db: SqlRunner): Promise<SchemaDrift[]> {
+export async function verifyOutboxSchema(
+  db: SqlRunner,
+  options: VerifyOutboxSchemaOptions = {},
+): Promise<SchemaDrift[]> {
   const [version] = await queryRows<{ server_version_num: string | number }>(
     db,
     sql`SELECT current_setting('server_version_num') AS server_version_num, now() AS read_at`,
@@ -30,10 +40,19 @@ export async function verifyOutboxSchema(db: SqlRunner): Promise<SchemaDrift[]> 
       : [];
   const catalog = await readOutboxCatalog(db);
 
-  return [...drift, ...OUTBOX_TABLES.flatMap((table) => diffTable(table, catalog))];
+  return [
+    ...drift,
+    ...OUTBOX_TABLES.flatMap((table) =>
+      diffTable(table, catalog, options.fairness && table === outboxJob ? FAIRNESS_INDEXES : []),
+    ),
+  ];
 }
 
-function diffTable(table: PgTable, catalog: OutboxCatalog): SchemaDrift[] {
+function diffTable(
+  table: PgTable,
+  catalog: OutboxCatalog,
+  optionalIndexes: readonly string[],
+): SchemaDrift[] {
   const config = getTableConfig(table);
   const tableName = config.name;
   const liveColumns = catalog.columns.filter((column) => column.table === tableName);
@@ -80,7 +99,9 @@ function diffTable(table: PgTable, catalog: OutboxCatalog): SchemaDrift[] {
     catalog.indexes.filter((i) => i.table === tableName).map((i) => [i.name, i]),
   );
 
-  for (const name of config.indexes.flatMap((index) => index.config.name ?? [])) {
+  const expectedIndexes = config.indexes.flatMap((index) => index.config.name ?? []);
+
+  for (const name of [...expectedIndexes, ...optionalIndexes]) {
     const live = liveIndexes.get(name);
 
     if (!live) {

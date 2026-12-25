@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { OUTBOX_MIGRATIONS, OUTBOX_PERFORMANCE_MIGRATION } from '../sql';
+import { OUTBOX_FAIRNESS_MIGRATION, OUTBOX_MIGRATIONS, OUTBOX_PERFORMANCE_MIGRATION } from '../sql';
 import {
   createOutboxTestDatabase,
   type OutboxTestDatabase,
@@ -52,6 +52,64 @@ describe('verifyOutboxSchema', () => {
     expect((await testDb.client.query('SELECT dedupe_key FROM outbox.job')).rows).toEqual([
       { dedupe_key: 'old' },
     ]);
+  });
+
+  describe('tenant fairness index', () => {
+    const migrate = async () => {
+      for (const statement of OUTBOX_FAIRNESS_MIGRATION.statements) {
+        await testDb.client.exec(statement);
+      }
+    };
+
+    it('is required only when asked for', async () => {
+      expect(await verifyOutboxSchema(testDb.db)).toEqual([]);
+      expect(await verifyOutboxSchema(testDb.db, { fairness: false })).toEqual([]);
+      expect(await verifyOutboxSchema(testDb.db, { fairness: true })).toEqual([
+        { type: 'missing_index', table: 'job', name: 'job_fair_due_idx' },
+      ]);
+    });
+
+    it('applies on its own after 0001_init, reruns safely and keeps its load-bearing shape', async () => {
+      await migrate();
+      await migrate();
+
+      expect(await verifyOutboxSchema(testDb.db)).toEqual([]);
+      expect(await verifyOutboxSchema(testDb.db, { fairness: true })).toEqual([]);
+
+      const { indexes } = await readOutboxCatalog(testDb.db);
+      expect(
+        indexes
+          .find((index) => index.name === 'job_fair_due_idx')
+          ?.definition.replace(/^.* USING /, ''),
+      ).toBe(
+        "btree (kind, COALESCE(tenant_key, ''::text), COALESCE(next_attempt_at, available_at), created_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'retrying'::text]))",
+      );
+    });
+
+    it('reports an INVALID build, which the planner would never use', async () => {
+      await migrate();
+      await testDb.db.execute(
+        sql`UPDATE pg_index SET indisvalid = false WHERE indexrelid = '"outbox"."job_fair_due_idx"'::regclass`,
+      );
+
+      expect(await verifyOutboxSchema(testDb.db, { fairness: true })).toEqual([
+        { type: 'invalid_index', table: 'job', name: 'job_fair_due_idx' },
+      ]);
+    });
+
+    it('reports it alongside ordinary drift, and a missing table only once', async () => {
+      await testDb.db.execute(sql`DROP INDEX "outbox"."job_claim_due_idx"`);
+      expect(await verifyOutboxSchema(testDb.db, { fairness: true })).toEqual([
+        { type: 'missing_index', table: 'job', name: 'job_claim_due_idx' },
+        { type: 'missing_index', table: 'job', name: 'job_fair_due_idx' },
+      ]);
+
+      await testDb.db.execute(sql`DROP SCHEMA "outbox" CASCADE`);
+      expect(await verifyOutboxSchema(testDb.db, { fairness: true })).toEqual([
+        { type: 'missing_table', table: 'job' },
+        { type: 'missing_table', table: 'attempt' },
+      ]);
+    });
   });
 
   // port: job-outbox-claim-indexes.schema.db:73

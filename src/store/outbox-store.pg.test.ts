@@ -2,7 +2,7 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { v7 as uuidv7 } from 'uuid';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { OUTBOX_PERFORMANCE_MIGRATION } from '../sql';
+import { OUTBOX_FAIRNESS_MIGRATION, OUTBOX_PERFORMANCE_MIGRATION } from '../sql';
 import { pgSuiteDrivers, pgUrls, type PgDriver } from '../test-support/drivers';
 import { recordingRunner } from '../test-support/recording-runner';
 import {
@@ -596,6 +596,55 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
           expect((await claimDue(driver.db, claim))[0]?.id).toBe(mail.id);
           expect(await claimDue(driver.db, claim)).toEqual([]);
         });
+      });
+
+      // The two lookups a fair claim is built from, against one tenant that owns almost every row.
+      it('steps between tenants and reads a head without scanning a large backlog', async () => {
+        await driver.pool.query(`
+          UPDATE outbox.job SET tenant_key = 'm-whale', available_at = now() - interval '1 hour'`);
+        await insertJob(driver.db, newJob({ tenantKey: 'z-small' }), null);
+        await insertJob(driver.db, newJob({ tenantKey: null }), null);
+
+        const waiting = `kind = 'email.welcome' AND status IN ('pending', 'retrying')`;
+        const nextTenant = (after: string) =>
+          `SELECT COALESCE(tenant_key, '') AS tenant FROM outbox.job
+           WHERE ${waiting} AND COALESCE(tenant_key, '') > '${after}'
+           ORDER BY COALESCE(tenant_key, '') LIMIT 1`;
+        const head = (tenant: string) =>
+          `SELECT COALESCE(tenant_key, '') AS tenant FROM outbox.job
+           WHERE ${waiting} AND COALESCE(tenant_key, '') = '${tenant}'
+             AND COALESCE(next_attempt_at, available_at) <= now()
+           ORDER BY COALESCE(next_attempt_at, available_at), created_at, id LIMIT 1`;
+
+        try {
+          for (const statement of OUTBOX_FAIRNESS_MIGRATION.statements) {
+            await driver.pool.query(statement);
+          }
+          await driver.pool.query('VACUUM ANALYZE outbox.job');
+
+          for (const [query, tenant] of [
+            [nextTenant(''), 'm-whale'],
+            [nextTenant('m-whale'), 'z-small'],
+            [head('m-whale'), 'm-whale'],
+            [head('z-small'), 'z-small'],
+            [head(''), ''],
+          ] as const) {
+            expect((await driver.pool.query(query)).rows).toEqual([{ tenant }]);
+
+            const { rows } = await driver.pool.query(
+              `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
+            );
+            const { Plan: root } = rows[0]['QUERY PLAN'][0];
+            const plan = JSON.stringify(root);
+
+            expect(plan).toContain('job_fair_due_idx');
+            expect(plan).not.toContain('"Node Type":"Sort"');
+            // One index descent plus its heap row; scanning the backlog would read hundreds of pages.
+            expect(root['Shared Hit Blocks'] + root['Shared Read Blocks']).toBeLessThan(12);
+          }
+        } finally {
+          await driver.pool.query('DROP INDEX IF EXISTS outbox.job_fair_due_idx');
+        }
       });
 
       it('claims a rare kind through the kind-filtered partial index', async () => {
