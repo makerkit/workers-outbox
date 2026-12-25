@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade notes
+
+- Don't run `drizzle-kit push` if you use an optional index: it drops them without asking. See "Optional performance migration" in the README.
+
 ## 0.0.6 — 2026-12-14
 
 ### Upgrade notes

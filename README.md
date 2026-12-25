@@ -944,7 +944,9 @@ if (drift.length > 0) {
 
 For `job_created_idx`, also check status-filtered lists after a burst of pending work. PostgreSQL can choose the new index and filter many recent rows before finding the requested status. The statements use `IF NOT EXISTS`. PostgreSQL skips matching names without checking their definitions or validity. Check existing indexes separately because `verifyOutboxSchema` only checks required indexes.
 
-The supplied statements block writes during each index build. On a busy table, use `CREATE INDEX CONCURRENTLY IF NOT EXISTS` in a custom migration and run each statement outside a transaction.
+The supplied statements block writes during each index build. On a busy table, build with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` instead. It can't run in a transaction, so not through `drizzle-kit migrate`. Run it by hand first, and a migration holding the supplied statement then skips the existing name. If the build is interrupted, the index stays invalid and later runs skip it too. Rebuild it with `REINDEX INDEX CONCURRENTLY outbox.<name>`.
+
+**Don't run `drizzle-kit push` with an optional index.** The Drizzle schema omits these indexes, so `push` drops them without asking. `generate` with `migrate` leaves them alone. Add the statements to a migration made with `drizzle-kit generate --custom`.
 
 **Time limits.** All phases, including connection checkout and queue sends, share `invocationBudgetMs` (default 840 s). A job whose claim arrives too late to run safely closes as `claim_late` and retries in 5 s without spending an attempt or a crash.
 
