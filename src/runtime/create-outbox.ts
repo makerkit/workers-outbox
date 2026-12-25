@@ -59,6 +59,17 @@ export interface OutboxBaseOptions<J extends readonly AnyJob[]> {
   lanes?: number;
   /** One queue or one per lane; a lane without a queue is driven by cron only. */
   queue?: QueueSender | Readonly<Record<string, QueueSender>>;
+  /**
+   * Preview. On these lanes a drain or cron sweep serves the next waiting tenant instead of the
+   * oldest job, so one tenant's backlog can't hold back the rest. Untenanted jobs take turns as one
+   * tenant. A targeted nudge, which starts most jobs on a lane with a queue, still runs the job it
+   * names. Shares turns, not worker time, and never interrupts a job.
+   *
+   * Run `OUTBOX_FAIRNESS_MIGRATION` first, and check it with
+   * `verifyOutboxSchema(db, { fairness: true })`. Until its index is usable, claims stay
+   * oldest-first and emit `fairness_fallback`.
+   */
+  fairness?: { lanes: readonly string[] };
   /** Record delivery results. Reuses an active handler or handoff connection when available. */
   recordNudges?: boolean;
   /**
@@ -166,6 +177,9 @@ export const RUNTIME = Symbol('workers-outbox.runtime');
 
 const MAX_DEDUPE_KEY_LENGTH = 512;
 
+// Keeps job_fair_due_idx entries, which also hold a kind, under PostgreSQL's 2,704-byte limit.
+const MAX_TENANT_KEY_LENGTH = 512;
+
 export const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
 
 export const DEFAULT_MAX_METADATA_BYTES = 256 * 1024;
@@ -227,6 +241,19 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     throw new Error(`createOutbox: lanes must be a positive integer, got ${lanes}`);
   }
 
+  const fairLanes = new Set(options.fairness?.lanes);
+
+  for (const lane of fairLanes) {
+    if (!registry.lanes().includes(lane)) {
+      throw new Error(
+        `createOutbox: fairness.lanes names ${JSON.stringify(lane)}, but no job uses that lane (lanes: ${registry
+          .lanes()
+          .map((name) => JSON.stringify(name))
+          .join(', ')})`,
+      );
+    }
+  }
+
   const version = parseVersion(options.version);
   const generateId = options.generateId ?? uuidv7;
   const strictEnqueue = options.strictEnqueue ?? false;
@@ -242,6 +269,7 @@ export function createOutbox<const J extends readonly AnyJob[]>(
   const runtime = createRuntime({
     version,
     registry,
+    fairLanes,
     deps: options.deps,
     connect: options.connect,
     lanes,
@@ -396,6 +424,12 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       } = request;
       if (tenantKey === '') {
         throw new Error('outbox.enqueue: tenantKey must be non-empty, or null for no tenant');
+      }
+
+      if (tenantKey != null && tenantKey.length > MAX_TENANT_KEY_LENGTH) {
+        throw new Error(
+          `outbox.enqueue: tenantKey must be at most ${MAX_TENANT_KEY_LENGTH} characters`,
+        );
       }
 
       if (dedupeKey.length === 0 || dedupeKey.length > MAX_DEDUPE_KEY_LENGTH) {

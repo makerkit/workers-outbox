@@ -13,18 +13,29 @@ export type SchemaDrift =
   | { type: 'missing_index'; table: string; name: string }
   /** Left INVALID by an interrupted concurrent build: drop it and rebuild. */
   | { type: 'invalid_index'; table: string; name: string }
+  /** Same name, wrong columns or condition: drop it and rebuild. Only checked for `fairness`. */
+  | { type: 'index_mismatch'; table: string; name: string; expected: string; actual: string }
   | { type: 'unsupported_version'; minimum: number; actual: number };
 
 export interface VerifyOutboxSchemaOptions {
-  /** Also require the index from `OUTBOX_FAIRNESS_MIGRATION`. Default `false`. */
+  /**
+   * Set it if you use `createOutbox({ fairness })`: also requires the `OUTBOX_FAIRNESS_MIGRATION`
+   * index, with its exact definition. Default `false`: a missing one isn't reported.
+   */
   fairness?: boolean;
 }
 
 const OUTBOX_TABLES = [outboxJob, outboxAttempt];
 
-const FAIRNESS_INDEXES = ['job_fair_due_idx'];
+// As Postgres prints it. `IF NOT EXISTS` skips any index with this name, so the name proves nothing.
+const FAIRNESS_INDEXES: Readonly<Record<string, string>> = {
+  job_fair_due_idx: `btree (kind, COALESCE(tenant_key, ''::text) COLLATE "C", COALESCE(next_attempt_at, available_at), created_at, id) WHERE ((lease_token IS NULL) AND (finished_at IS NULL))`,
+};
 
-/** Empty = matches. Compares columns and names, not index/CHECK bodies; extra objects aren't drift. */
+/**
+ * Empty = matches. Compares columns and names, not index/CHECK bodies (except the `fairness` index);
+ * extra objects aren't drift.
+ */
 export async function verifyOutboxSchema(
   db: SqlRunner,
   options: VerifyOutboxSchemaOptions = {},
@@ -43,7 +54,7 @@ export async function verifyOutboxSchema(
   return [
     ...drift,
     ...OUTBOX_TABLES.flatMap((table) =>
-      diffTable(table, catalog, options.fairness && table === outboxJob ? FAIRNESS_INDEXES : []),
+      diffTable(table, catalog, options.fairness && table === outboxJob ? FAIRNESS_INDEXES : {}),
     ),
   ];
 }
@@ -51,7 +62,7 @@ export async function verifyOutboxSchema(
 function diffTable(
   table: PgTable,
   catalog: OutboxCatalog,
-  optionalIndexes: readonly string[],
+  optionalIndexes: Readonly<Record<string, string>>,
 ): SchemaDrift[] {
   const config = getTableConfig(table);
   const tableName = config.name;
@@ -101,7 +112,7 @@ function diffTable(
 
   const expectedIndexes = config.indexes.flatMap((index) => index.config.name ?? []);
 
-  for (const name of [...expectedIndexes, ...optionalIndexes]) {
+  for (const name of [...expectedIndexes, ...Object.keys(optionalIndexes)]) {
     const live = liveIndexes.get(name);
 
     if (!live) {
@@ -109,6 +120,13 @@ function diffTable(
     } else if (!live.valid) {
       // pg_indexes lists it, but the planner never uses it: claims silently degrade.
       drift.push({ type: 'invalid_index', table: tableName, name });
+    } else if (optionalIndexes[name] !== undefined) {
+      const expected = optionalIndexes[name];
+      const actual = describeIndex(live.definition);
+
+      if (actual !== expected) {
+        drift.push({ type: 'index_mismatch', table: tableName, name, expected, actual });
+      }
     }
   }
 
@@ -129,6 +147,11 @@ function expectedConstraintNames(table: PgTable) {
     ...config.foreignKeys.map((fk) => fk.getName()),
     ...config.checks.map((c) => c.name),
   ];
+}
+
+/** Method, columns and condition. Storage options such as `fillfactor` don't change what it can do. */
+function describeIndex(definition: string) {
+  return definition.replace(/^.*? USING /, '').replace(/ WITH \([^)]*\)/, '');
 }
 
 function describeColumn(type: string, notNull: boolean) {

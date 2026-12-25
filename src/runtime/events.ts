@@ -70,6 +70,15 @@ export type OutboxEvent =
       attemptNo: number;
       claimLatencyMs: number;
     }
+  | {
+      /**
+       * This claim took the oldest due job instead of the next tenant's. `index_unusable`: run
+       * `OUTBOX_FAIRNESS_MIGRATION` (once per connection and drain). `locked`: other workers held
+       * each tenant's jobs. `walk_limit`: too many tenants in a row had nothing due.
+       */
+      type: 'fairness_fallback';
+      reason: 'index_unusable' | 'locked' | 'walk_limit';
+    }
   | { type: 'nudge_invalid_ids'; count: number }
   | { type: 'nudge_sent'; ids: string[]; lane: string; delaySeconds: number }
   | { type: 'nudge_failed'; ids: string[]; lane: string; error: SerializedError }

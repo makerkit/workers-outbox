@@ -1,5 +1,5 @@
 import type { Outbox } from '../runtime/create-outbox';
-import type { Budget } from '../runtime/runtime';
+import type { Budget, FairRotation } from '../runtime/runtime';
 
 import { RUNTIME } from '../runtime/create-outbox';
 import { DeadlineExceededError } from '../runtime/deadline';
@@ -155,6 +155,12 @@ export function createScheduledHandler<Env, Ctx = unknown>(
   // Seed the rotation from the scheduled minute on cold starts. Mixing its
   // bits avoids always choosing the same first route on a fixed cron interval.
   let handoffTurn: number | undefined;
+  // Outlive the tick, so the next one resumes each rotation. Slices and the sweep differ in kinds.
+  const sweepRotation: FairRotation = [];
+  const reservedSlices = (options.reserved ?? []).map((slice) => ({
+    slice,
+    rotation: [] as FairRotation,
+  }));
   return async (event: ScheduledEventLike, env: Env, ctx: Ctx) => {
     const outbox = outboxFor(env, ctx);
     const runtime = outbox[RUNTIME];
@@ -236,9 +242,9 @@ export function createScheduledHandler<Env, Ctx = unknown>(
       }),
     );
 
-    for (const slice of options.reserved ?? []) {
+    for (const { slice, rotation } of reservedSlices) {
       await phase('reserved', () =>
-        runtime.drain(slice.budget, 'sweep', { kinds: slice.kinds }, drainWithin),
+        runtime.drain(slice.budget, 'sweep', { kinds: slice.kinds }, { ...drainWithin, rotation }),
       );
     }
 
@@ -252,7 +258,9 @@ export function createScheduledHandler<Env, Ctx = unknown>(
     }
 
     const sweepDeadlineAt = Math.min(drainWithin.deadlineAt, runtime.nowMs() + budget.deadlineMs);
-    const report = await phase('drain', () => runtime.drain(budget, 'sweep', {}, drainWithin));
+    const report = await phase('drain', () =>
+      runtime.drain(budget, 'sweep', {}, { ...drainWithin, rotation: sweepRotation }),
+    );
     // Include jobs that fit the nominal sweep but cannot fit what earlier phases left.
     // This also covers a sweep that claimed nothing, and one that spent its entire window.
     const remainingSweepMs = Math.max(0, sweepDeadlineAt - runtime.nowMs());

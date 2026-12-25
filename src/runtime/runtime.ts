@@ -18,6 +18,7 @@ import {
 import {
   claimByIds,
   claimDue,
+  claimFair,
   countBacklog,
   deleteFinishedJobs,
   hasDueJobs,
@@ -26,6 +27,7 @@ import {
   listExpiredLeases,
   markRecoveryAttempt,
   readAttemptOutcome,
+  readFairStart,
   setSettlementTimeouts,
   recordNudgeResult,
   settleJob,
@@ -71,6 +73,8 @@ export interface TransitionHookEvent {
 
 export interface RuntimeConfig {
   registry: JobRegistry;
+  /** Lanes whose drains and sweeps rotate between tenants. */
+  fairLanes: ReadonlySet<string>;
   deps: unknown;
   connect: () => Promise<LaneConnection>;
   lanes: number;
@@ -115,6 +119,18 @@ export interface RunReport extends OutcomeTally {
   reachedLimit: boolean;
   reachedDeadline: boolean;
 }
+
+/**
+ * Where each connection's tenant rotation stands, by connection index. Handlers keep one per drain
+ * scope for the isolate's lifetime; the runtime itself lives for one invocation. Losing it only
+ * affects order.
+ */
+export type FairRotation = {
+  /** The tenant last served, `''` for untenanted. Undefined = not yet read from the database. */
+  cursor?: string | null;
+  /** In a scope that also covers ordinary lanes: they go first on the next claim. */
+  ordinaryNext?: boolean;
+}[];
 
 type TallyKey = keyof OutcomeTally;
 
@@ -275,6 +291,12 @@ const MAX_VERSION_REDIRECT_SECONDS = 15 * 60;
 const MAX_VERSION_REDIRECT_EXPONENT = Math.ceil(
   Math.log2(MAX_VERSION_REDIRECT_SECONDS / RENUDGE_DELAY_SECONDS),
 );
+
+// Tenants one fair claim looks at: about 96 index probes, two per kind and tenant. Then once more, wider.
+const FAIR_WALK_PROBES = 96;
+const MIN_FAIR_WALK = 4;
+const WIDE_FAIR_WALK = 256;
+const MAX_FAIR_LOCKED = 2;
 
 // One platform invocation window: a handed-off nudge has run, or been re-sent, by then. Within
 // it the cron does not hand the same job off again, so a backlog cannot pile up duplicates.
@@ -1284,8 +1306,9 @@ export function createRuntime(config: RuntimeConfig) {
     budget: Budget,
     trigger: 'sweep' | 'drain',
     scope: Scope = {},
-    options: { deadlineAt?: number } = {},
+    options: { deadlineAt?: number; rotation?: FairRotation } = {},
   ) {
+    const rotation = options.rotation ?? [];
     const report = emptyReport();
     const started = clock.nowMs();
     // The budget's own window, and never past the invocation's.
@@ -1294,7 +1317,10 @@ export function createRuntime(config: RuntimeConfig) {
 
     await withLanes(
       config.lanes,
-      async (lane) => {
+      async (lane, index) => {
+        const slot = (rotation[index] ??= {});
+        const indexUnusable = { reported: false };
+
         for (;;) {
           // Awaited first: from the budget checks to `reserved++` nothing may yield to another lane.
           if (!(await lane.ready(deadlineAt))) {
@@ -1324,29 +1350,39 @@ export function createRuntime(config: RuntimeConfig) {
           }
 
           reserved++;
-          const claimedAtMs = clock.nowMs();
-          const [claimed] = await lane.bounded(
-            () =>
-              claimDue(lane.db, {
-                ...gate,
-                kinds,
-                limit: 1,
-                trigger,
-                leaseToken: uuidv7(),
-                now: clock.dbNow(),
-              }),
-            deadlineAt,
-            'claim',
-          );
+          const isFair = (k: KindFilter) => config.fairLanes.has(registry.laneOf(k.kind)!);
+          const fair = kinds.filter(isFair);
+          const ordinary = kinds.filter((k) => !isFair(k));
+          const rotate = () => claimRotating(lane, slot, fair, trigger, deadlineAt, indexUnusable);
+          const takeOldest = () => claimOldest(lane, ordinary, trigger, deadlineAt);
+          // A sweep over both kinds of lane alternates, so neither backlog can starve the other.
+          const order = [
+            ...(fair.some((k) => k.fits) ? [rotate] : []),
+            ...(ordinary.some((k) => k.fits) ? [takeOldest] : []),
+          ];
 
-          if (!claimed) {
+          if (order.length === 2) {
+            if (slot.ordinaryNext) order.reverse();
+            slot.ordinaryNext = !slot.ordinaryNext;
+          }
+
+          let claimed: Awaited<ReturnType<typeof claimOldest>> = 'dry';
+
+          for (const claim of order) {
+            claimed = await claim();
+
+            if (claimed !== 'dry') break;
+          }
+
+          if (claimed === 'dry' || claimed === 'deadline') {
             reserved--;
+            report.reachedDeadline ||= claimed === 'deadline';
 
             return;
           }
 
           try {
-            await runClaimed(lane, claimed, report, trigger, claimedAtMs, deadlineAt);
+            await runClaimed(lane, claimed.job, report, trigger, claimed.claimedAtMs, deadlineAt);
           } catch (error) {
             recordError(report, error);
             emit({ type: 'infra_error', operation: 'run_job', ...dbFault(error) });
@@ -1357,6 +1393,124 @@ export function createRuntime(config: RuntimeConfig) {
     );
 
     return report;
+  }
+
+  /**
+   * The next tenant's oldest due job, or the oldest of all when the rotation can't find one: fairness
+   * decides which job runs, never whether one does. Each statement is bounded by `deadlineAt`.
+   */
+  async function claimRotating(
+    lane: Lane,
+    slot: FairRotation[number],
+    kinds: readonly KindFilter[],
+    trigger: 'sweep' | 'drain',
+    deadlineAt: number,
+    indexUnusable: { reported: boolean },
+  ): Promise<{ job: ClaimedJob; claimedAtMs: number } | 'dry' | 'deadline'> {
+    const oldest = async (reason: 'index_unusable' | 'locked' | 'walk_limit') => {
+      if (reason !== 'index_unusable' || !indexUnusable.reported) {
+        emit({ type: 'fairness_fallback', reason });
+      }
+      if (reason === 'index_unusable') {
+        indexUnusable.reported = true;
+      }
+
+      return claimOldest(lane, kinds, trigger, deadlineAt);
+    };
+
+    if (indexUnusable.reported) {
+      return oldest('index_unusable');
+    }
+
+    if (slot.cursor === undefined) {
+      const start = await lane.bounded(
+        () => readFairStart(lane.db, { kinds: kinds.map((k) => k.kind), now: clock.dbNow() }),
+        deadlineAt,
+        'fair start',
+      );
+
+      // Without its index a fair claim scans the backlog. Checked again by the next drain.
+      if (!start.indexReady) {
+        return oldest('index_unusable');
+      }
+
+      slot.cursor = start.cursor;
+    }
+
+    const fitting = kinds.filter((k) => k.fits).length;
+    let maxTenants = Math.max(MIN_FAIR_WALK, Math.floor(FAIR_WALK_PROBES / (2 * fitting || 1)));
+    let locked = 0;
+
+    for (;;) {
+      if (clock.nowMs() >= deadlineAt) {
+        return 'deadline';
+      }
+
+      const claimedAtMs = clock.nowMs();
+      const claim = await lane.bounded(
+        () =>
+          claimFair(lane.db, {
+            ...gate,
+            kinds,
+            cursor: slot.cursor ?? null,
+            maxTenants,
+            trigger,
+            leaseToken: uuidv7(),
+            now: clock.dbNow(),
+          }),
+        deadlineAt,
+        'claim',
+      );
+      slot.cursor = claim.cursor;
+
+      if (claim.result === 'claimed') {
+        return { job: claim.job, claimedAtMs };
+      }
+
+      if (claim.result === 'dry') {
+        return 'dry';
+      }
+
+      if (claim.result === 'locked' && ++locked > MAX_FAIR_LOCKED) {
+        return oldest('locked');
+      }
+
+      if (claim.result === 'advanced') {
+        if (maxTenants >= WIDE_FAIR_WALK) {
+          return oldest('walk_limit');
+        }
+
+        maxTenants = WIDE_FAIR_WALK;
+      }
+    }
+  }
+
+  async function claimOldest(
+    lane: Lane,
+    kinds: readonly KindFilter[],
+    trigger: 'sweep' | 'drain',
+    deadlineAt: number,
+  ): Promise<{ job: ClaimedJob; claimedAtMs: number } | 'dry' | 'deadline'> {
+    if (clock.nowMs() >= deadlineAt) {
+      return 'deadline';
+    }
+
+    const claimedAtMs = clock.nowMs();
+    const [job] = await lane.bounded(
+      () =>
+        claimDue(lane.db, {
+          ...gate,
+          kinds,
+          limit: 1,
+          trigger,
+          leaseToken: uuidv7(),
+          now: clock.dbNow(),
+        }),
+      deadlineAt,
+      'claim',
+    );
+
+    return job ? { job, claimedAtMs } : 'dry';
   }
 
   // Long kinds get a durable path through the queue (15 min budget) even when every nudge is lost.

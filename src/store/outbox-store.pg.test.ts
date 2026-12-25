@@ -1,21 +1,29 @@
+import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { v7 as uuidv7 } from 'uuid';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+import type { SqlRunner } from '../drizzle/catalog';
 
 import { OUTBOX_FAIRNESS_MIGRATION, OUTBOX_PERFORMANCE_MIGRATION } from '../sql';
 import { pgSuiteDrivers, pgUrls, type PgDriver } from '../test-support/drivers';
 import { recordingRunner } from '../test-support/recording-runner';
+import { untilIndexesUsable } from '../test-support/store-fixtures';
 import {
   cancelJob,
   cancelJobs,
   claimByIds,
   claimDue,
+  claimFair,
   deleteFinishedJobs,
   deleteTenantJobs,
+  hasDueJobs,
   insertJob,
+  listDueJobIds,
   listExpiredLeases,
   listJobs,
   markRecoveryAttempt,
+  readFairStart,
   replayJob,
   replayJobs,
   rescheduleNow,
@@ -434,6 +442,11 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
     });
 
     describe('query plans', () => {
+      // These tests set their own statistics. An autovacuum during a seeding insert records an empty
+      // table, and then every statement here plans a scan of it.
+      beforeAll(() => driver.pool.query('ALTER TABLE outbox.job SET (autovacuum_enabled = false)'));
+      afterAll(() => driver.pool.query('ALTER TABLE outbox.job RESET (autovacuum_enabled)'));
+
       beforeEach(async () => {
         await driver.pool.query(`
         INSERT INTO "outbox"."job" (id, kind, dedupe_key, payload, available_at)
@@ -451,6 +464,7 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
           for (const statement of OUTBOX_PERFORMANCE_MIGRATION.statements) {
             await driver.pool.query(statement);
           }
+          await untilIndexesUsable(driver.db);
           await driver.pool.query('ANALYZE outbox.job');
           await check();
         } finally {
@@ -598,53 +612,214 @@ describe.skipIf(pgUrls().length === 0).each(drivers)(
         });
       });
 
-      // The two lookups a fair claim is built from, against one tenant that owns almost every row.
-      it('steps between tenants and reads a head without scanning a large backlog', async () => {
-        await driver.pool.query(`
-          UPDATE outbox.job SET tenant_key = 'm-whale', available_at = now() - interval '1 hour'`);
-        await insertJob(driver.db, newJob({ tenantKey: 'z-small' }), null);
-        await insertJob(driver.db, newJob({ tenantKey: null }), null);
+      describe('tenant fairness index', () => {
+        const kinds = ['a', 'b', 'c'].map((kind) => ({ ...EMAIL, kind }));
 
-        const waiting = `kind = 'email.welcome' AND status IN ('pending', 'retrying')`;
-        const nextTenant = (after: string) =>
-          `SELECT COALESCE(tenant_key, '') AS tenant FROM outbox.job
-           WHERE ${waiting} AND COALESCE(tenant_key, '') > '${after}'
-           ORDER BY COALESCE(tenant_key, '') LIMIT 1`;
-        const head = (tenant: string) =>
-          `SELECT COALESCE(tenant_key, '') AS tenant FROM outbox.job
-           WHERE ${waiting} AND COALESCE(tenant_key, '') = '${tenant}'
-             AND COALESCE(next_attempt_at, available_at) <= now()
-           ORDER BY COALESCE(next_attempt_at, available_at), created_at, id LIMIT 1`;
-
-        try {
+        beforeEach(async () => {
+          await driver.pool.query('TRUNCATE outbox.job CASCADE');
           for (const statement of OUTBOX_FAIRNESS_MIGRATION.statements) {
             await driver.pool.query(statement);
           }
-          await driver.pool.query('VACUUM ANALYZE outbox.job');
+        });
 
-          for (const [query, tenant] of [
-            [nextTenant(''), 'm-whale'],
-            [nextTenant('m-whale'), 'z-small'],
-            [head('m-whale'), 'm-whale'],
-            [head('z-small'), 'z-small'],
-            [head(''), ''],
-          ] as const) {
-            expect((await driver.pool.query(query)).rows).toEqual([{ tenant }]);
+        afterEach(() => driver.pool.query('DROP INDEX IF EXISTS outbox.job_fair_due_idx'));
 
-            const { rows } = await driver.pool.query(
-              `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
+        const seed = (count: number, tenant: string, availableAt: string) =>
+          driver.pool.query(`
+            INSERT INTO outbox.job (id, kind, dedupe_key, payload, tenant_key, available_at)
+            SELECT gen_random_uuid(), (ARRAY['a', 'b', 'c'])[1 + g % 3], gen_random_uuid()::text, '{}',
+                   ${tenant}, ${availableAt} FROM generate_series(1, ${count}) AS g`);
+
+        const buffersOf = async (
+          run: (db: ReturnType<typeof recordingRunner>['runner']) => Promise<unknown>,
+        ) => {
+          const client = await driver.pool.connect();
+
+          try {
+            await client.query('BEGIN');
+            const { runner, recorded } = recordingRunner(drizzle({ client }));
+            const result = await run(runner);
+            await client.query('ROLLBACK');
+            await client.query('BEGIN');
+            const statement = recorded.at(-1)!;
+            const { rows } = await client.query(
+              `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement.sql}`,
+              statement.params,
             );
-            const { Plan: root } = rows[0]['QUERY PLAN'][0];
-            const plan = JSON.stringify(root);
+            await client.query('ROLLBACK');
+            const root = rows[0]['QUERY PLAN'][0].Plan;
 
-            expect(plan).toContain('job_fair_due_idx');
-            expect(plan).not.toContain('"Node Type":"Sort"');
-            // One index descent plus its heap row; scanning the backlog would read hundreds of pages.
-            expect(root['Shared Hit Blocks'] + root['Shared Read Blocks']).toBeLessThan(12);
+            return {
+              result,
+              buffers: root['Shared Hit Blocks'] + root['Shared Read Blocks'],
+              plan: JSON.stringify(root),
+            };
+          } finally {
+            client.release();
           }
-        } finally {
-          await driver.pool.query('DROP INDEX IF EXISTS outbox.job_fair_due_idx');
-        }
+        };
+
+        const fair = (db: SqlRunner, cursor: string) =>
+          claimFair(db, {
+            kinds,
+            cursor,
+            maxTenants: 32,
+            trigger: 'sweep',
+            leaseToken: uuidv7(),
+            now: null,
+          });
+
+        // Few tenants is the shape that misleads the planner: it expects any probe to hit at once.
+        // A scan of the backlog reads thousands of pages, whatever index or join it goes through.
+        it.each(['never analyzed', 'analyzed while idle', 'analyzed'])(
+          'claims beside a 60k backlog without reading it, on a table %s',
+          async (statistics) => {
+            if (statistics === 'analyzed while idle') {
+              await driver.pool.query('ANALYZE outbox.job');
+            }
+            await seed(30_000, `'m-whale'`, `now() - interval '1 hour' + g * interval '1 ms'`);
+            await seed(30_000, `'n-future'`, `now() + interval '1 day'`);
+            await seed(3, `'z-small'`, 'now()');
+            if (statistics === 'analyzed') {
+              await driver.pool.query('VACUUM ANALYZE outbox.job');
+            }
+
+            for (const [cursor, tenantKey] of [
+              ['m-whale', 'z-small'], // past the future-only tenant
+              ['z-small', 'm-whale'], // wrapping around, into the backlog
+            ] as const) {
+              const { result, buffers } = await buffersOf((db) => fair(db, cursor));
+              expect(result).toMatchObject({ result: 'claimed', job: { tenantKey } });
+              expect(buffers).toBeLessThan(200);
+            }
+          },
+        );
+
+        // The dedupe index also starts with the tenant key, and once read a whole tenant's history.
+        it('matches no other index, so a misestimate has nothing worse to pick', async () => {
+          await seed(3_000, `'t' || (g % 100)`, 'now()');
+          await driver.pool.query('DROP INDEX outbox.job_fair_due_idx');
+          const { plan } = await buffersOf(async (db) => {
+            await db.execute(sql`SET LOCAL enable_seqscan = off`);
+            await fair(db, 't5');
+          });
+
+          expect(plan).not.toMatch(/"Index Cond":"[^"]*tenant_key/);
+        });
+
+        it('takes a tenant’s next job when a peer holds its oldest', async () => {
+          await seed(1, `'a'`, `now() - interval '2 minutes'`);
+          await seed(1, `'a'`, `now() - interval '1 minute'`);
+          const peer = await driver.pool.connect();
+
+          try {
+            await peer.query('BEGIN');
+            const { rows } = await peer.query(
+              'SELECT id FROM outbox.job ORDER BY available_at LIMIT 1 FOR UPDATE',
+            );
+            const claim = await fair(driver.db, '');
+            expect(claim).toMatchObject({ result: 'claimed', cursor: 'a' });
+            expect(claim).not.toMatchObject({ job: { id: rows[0].id } });
+          } finally {
+            await peer.query('ROLLBACK');
+            peer.release();
+          }
+        });
+
+        it('does not count as ready while an older transaction hides it from the planner', async () => {
+          const ready = async () =>
+            (await readFairStart(driver.db, { kinds: ['a'], now: null })).indexReady;
+          await seed(1, `'a'`, 'now()'); // alone on its page, so the update below stays there
+          await driver.pool.query('DROP INDEX outbox.job_fair_due_idx');
+          const older = await driver.pool.connect();
+
+          try {
+            await older.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+            await older.query('SELECT pg_current_xact_id()');
+            // Leaves row versions behind that the new index can't show to the older transaction.
+            await driver.pool.query('UPDATE outbox.job SET nudge_attempts = nudge_attempts + 1');
+            await driver.pool.query(OUTBOX_FAIRNESS_MIGRATION.statements[0]!);
+            expect(await ready()).toBe(false);
+          } finally {
+            await older.query('ROLLBACK');
+            older.release();
+          }
+
+          await untilIndexesUsable(driver.db);
+          expect(await ready()).toBe(true);
+        });
+
+        it('is never used by an ordinary statement, even with stale statistics', async () => {
+          await driver.pool.query('ANALYZE outbox.job');
+          await seed(30_000, `'t' || (g % 100)`, `now() + interval '1 day'`);
+          const job = await insertJob(driver.db, newJob({ kind: 'a' }), null);
+          const claim = { kinds: [kinds[0]!], leaseToken: uuidv7(), now: null };
+          const statements: ((db: SqlRunner) => Promise<unknown>)[] = [
+            (db) => claimByIds(db, { ...claim, ids: [job.id] }),
+            (db) => claimDue(db, { ...claim, limit: 1, trigger: 'sweep' }),
+            (db) => claimDue(db, { ...claim, limit: 1, trigger: 'sweep', tenantKey: 't1' }),
+            (db) => hasDueJobs(db, claim),
+            (db) => listDueJobIds(db, { kinds: ['a'], limit: 10, now: null, nudgeCooldownMs: 0 }),
+            (db) => listJobs(db, { tenantKey: 't1', limit: 10 }),
+          ];
+
+          for (const run of statements) {
+            const { plan } = await buffersOf(run);
+            expect(plan).not.toContain('job_fair_due_idx');
+          }
+        });
+
+        it('shares claims equally between equal tenants, with no job claimed twice', async () => {
+          for (const tenant of ['a', 'b', 'c']) await seed(200, `'${tenant}'`, 'now()');
+          const claimed: { id: string; tenant: string | null }[] = [];
+
+          await Promise.all(
+            Array.from({ length: 6 }, async () => {
+              let cursor: string | null = null;
+              while (claimed.length < 300) {
+                const claim = await claimFair(driver.db, {
+                  kinds,
+                  cursor,
+                  maxTenants: 32,
+                  trigger: 'sweep',
+                  leaseToken: uuidv7(),
+                  now: null,
+                });
+                cursor = claim.cursor;
+                if (claim.result === 'claimed') {
+                  claimed.push({ id: claim.job.id, tenant: claim.job.tenantKey });
+                }
+              }
+            }),
+          );
+
+          expect(new Set(claimed.map(({ id }) => id)).size).toBe(claimed.length);
+          for (const tenant of ['a', 'b', 'c']) {
+            const share = claimed.filter((job) => job.tenant === tenant).length;
+            // Six workers: each can be one turn ahead or behind.
+            expect(Math.abs(share - claimed.length / 3)).toBeLessThanOrEqual(6);
+          }
+        });
+
+        it('reports a tenant whose jobs peers hold as locked, then moves past it', async () => {
+          await seed(1, `'a'`, `now() - interval '1 minute'`);
+          await seed(1, `'b'`, `now() - interval '1 minute'`);
+          const peer = await driver.pool.connect();
+
+          try {
+            await peer.query('BEGIN');
+            await peer.query(`SELECT id FROM outbox.job WHERE tenant_key = 'a' FOR UPDATE`);
+            const first = await fair(driver.db, 'b');
+            expect(first).toEqual({ result: 'locked', cursor: 'a' });
+            expect(await fair(driver.db, first.cursor!)).toMatchObject({
+              result: 'claimed',
+              cursor: 'b',
+            });
+          } finally {
+            await peer.query('ROLLBACK');
+            peer.release();
+          }
+        });
       });
 
       it('claims a rare kind through the kind-filtered partial index', async () => {

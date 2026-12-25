@@ -945,6 +945,17 @@ describe.each(testDrivers())('runtime on $name', ({ create }) => {
       ).rejects.toThrow(/tenantKey/);
     });
 
+    it('accepts a tenantKey of 512 characters and no more', async () => {
+      const t = setup();
+      const enqueue = (tenantKey: string) =>
+        t.outbox.enqueue(driver.db, t.job, { payload: { n: 1 }, dedupeKey: 'k', tenantKey });
+
+      expect(await enqueue('t'.repeat(512))).toMatchObject({ status: 'created' });
+      await expect(enqueue('t'.repeat(513))).rejects.toThrow(
+        'outbox.enqueue: tenantKey must be at most 512 characters',
+      );
+    });
+
     it('reports a same-tenant key held by another kind as a kind conflict', async () => {
       const t = setup();
       const other = makeJob('other.job');

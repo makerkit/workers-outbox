@@ -364,7 +364,7 @@ In a `run` schedule, a strict refusal fails the whole occurrence (rolled back, `
 - `{ status: 'dedupe_conflict', reason: 'kind', existingKind }`. The key exists for a different job kind.
 - `{ status: 'invalid_payload', issues }`. The payload failed its schema, or is over `maxPayloadBytes` (default 256 KiB) as JSON: store large data elsewhere (e.g. R2) and enqueue its key.
 
-Use well-formed Unicode without NUL characters for `tenantKey`, `dedupeKey` and `correlationId`. Invalid identifiers throw even in lenient mode. Otherwise two distinct strings could be stored as the same key.
+Use well-formed Unicode without NUL characters for `tenantKey`, `dedupeKey` and `correlationId`, and at most 512 characters for `tenantKey` and `dedupeKey`. Invalid identifiers throw even in lenient mode. Otherwise two distinct strings could be stored as the same key.
 
 With a node-postgres pool, `outbox.transaction` owns the checkout from `BEGIN` through release, including with Drizzle’s `withReplicas()` router. It discards the checkout after a client read timeout, fatal session error or uncertain rollback. A custom adapter that exposes only `transaction(fn)` owns its checkout and cleanup.
 

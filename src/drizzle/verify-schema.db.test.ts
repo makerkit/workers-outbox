@@ -82,8 +82,43 @@ describe('verifyOutboxSchema', () => {
           .find((index) => index.name === 'job_fair_due_idx')
           ?.definition.replace(/^.* USING /, ''),
       ).toBe(
-        "btree (kind, COALESCE(tenant_key, ''::text), COALESCE(next_attempt_at, available_at), created_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'retrying'::text]))",
+        `btree (kind, COALESCE(tenant_key, ''::text) COLLATE "C", COALESCE(next_attempt_at, available_at), created_at, id) WHERE ((lease_token IS NULL) AND (finished_at IS NULL))`,
       );
+    });
+
+    it('keeps its migration id, which installations record as applied', () => {
+      expect(OUTBOX_FAIRNESS_MIGRATION.id).toBe('0003_tenant_fairness');
+    });
+
+    it.each([
+      ['other columns', 'CREATE INDEX job_fair_due_idx ON outbox.job (kind)'],
+      [
+        'the raw tenant key',
+        `CREATE INDEX job_fair_due_idx ON outbox.job (kind, tenant_key, COALESCE(next_attempt_at, available_at), created_at, id) WHERE lease_token IS NULL AND finished_at IS NULL`,
+      ],
+      [
+        'another condition',
+        `CREATE INDEX job_fair_due_idx ON outbox.job (kind, (COALESCE(tenant_key, '') COLLATE "C"), COALESCE(next_attempt_at, available_at), created_at, id) WHERE status = 'pending'`,
+      ],
+    ])('reports an existing index with %s, which the migration skips by name', async (_, ddl) => {
+      await testDb.client.exec(ddl);
+      await migrate();
+
+      expect(await verifyOutboxSchema(testDb.db, { fairness: true })).toEqual([
+        expect.objectContaining({ type: 'index_mismatch', table: 'job', name: 'job_fair_due_idx' }),
+      ]);
+      expect(await verifyOutboxSchema(testDb.db)).toEqual([]);
+    });
+
+    it('accepts storage options, which do not change what the index can do', async () => {
+      await testDb.client.exec(
+        OUTBOX_FAIRNESS_MIGRATION.statements[0]!.replace(
+          ' WHERE ',
+          ' WITH (fillfactor = 70) WHERE ',
+        ),
+      );
+
+      expect(await verifyOutboxSchema(testDb.db, { fairness: true })).toEqual([]);
     });
 
     it('reports an INVALID build, which the planner would never use', async () => {

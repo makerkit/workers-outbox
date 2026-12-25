@@ -122,14 +122,18 @@ export const OUTBOX_PERFORMANCE_MIGRATION: OutboxMigration = {
 };
 
 /**
- * Opt in after 0001_init, independently of 0002. Lets a claim step from one tenant with waiting jobs
- * to the next, and read a tenant's oldest due job, without scanning a large tenant's backlog.
- * No claim uses it yet: until tenant fairness ships it only adds write cost.
+ * Required by `createOutbox({ fairness })`, and useless without it. Needs 0001_init, not 0002.
+ * Blocks writes while it builds: on a busy table, first build the same index by hand with
+ * `CREATE INDEX CONCURRENTLY`, outside a transaction.
  */
 export const OUTBOX_FAIRNESS_MIGRATION: OutboxMigration = {
   id: '0003_tenant_fairness',
   statements: [
     // `kind` leads so another lane's backlog is never scanned. Untenanted jobs share the '' key.
-    `CREATE INDEX IF NOT EXISTS "job_fair_due_idx" ON "outbox"."job" ("kind", COALESCE("tenant_key", ''), COALESCE("next_attempt_at", "available_at"), "created_at", "id") WHERE "status" IN (${claimable})`,
+    // No lease and no finish time means pending or retrying (0001_init's CHECKs), spelled so that the
+    // planner can't tell. Otherwise stale statistics make it use this index for ordinary claims,
+    // or theirs for a fair one, and either scans a whole backlog. COLLATE "C" does the same for the
+    // dedupe index, which also leads on the tenant.
+    `CREATE INDEX IF NOT EXISTS "job_fair_due_idx" ON "outbox"."job" ("kind", (COALESCE("tenant_key", '') COLLATE "C"), COALESCE("next_attempt_at", "available_at"), "created_at", "id") WHERE "lease_token" IS NULL AND "finished_at" IS NULL`,
   ],
 };
