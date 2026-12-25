@@ -77,7 +77,12 @@ export type OutboxEvent =
   | { type: 'cleanup'; deleted: number }
   | { type: 'backlog'; report: import('../core/backlog').BacklogReport }
   | { type: 'continuation_sent'; lane: string }
-  | { type: 'continuation_skipped'; lane: string; reason: 'no_queue' }
+  | {
+      type: 'continuation_skipped';
+      lane: string;
+      /** `already_draining`: this lane's drain messages are still working through the backlog. */
+      reason: 'no_queue' | 'already_draining';
+    }
   | { type: 'continuation_failed'; lane: string; error: SerializedError }
   | {
       type: 'message_received';

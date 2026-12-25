@@ -41,6 +41,11 @@ export interface ScheduledHandlerOptions {
     batch?: number;
     /** Positive number of deletes per tick. Default 10. */
     maxBatches?: number;
+    /**
+     * Kinds this app used to register. Cleanup covers registered kinds only, because apps can
+     * share the schema, so finished jobs of a removed kind stay until it is listed here.
+     */
+    retiredKinds?: readonly string[];
   };
   /**
    * Recurring jobs. On a tick whose cron matches a schedule's, its jobs are enqueued (keyed by the
@@ -128,11 +133,21 @@ export function createScheduledHandler<Env, Ctx = unknown>(
     );
   }
 
+  const retiredKinds = options.retention?.retiredKinds ?? [];
+  if (
+    !Array.isArray(retiredKinds) ||
+    retiredKinds.some((kind) => typeof kind !== 'string' || kind === '')
+  ) {
+    throw new Error(
+      'createScheduledHandler: retention.retiredKinds must be an array of non-empty strings',
+    );
+  }
   const retention = {
     succeededRetentionMs: options.retention?.succeededRetentionMs ?? DEFAULT_SUCCEEDED_RETENTION_MS,
     terminalRetentionMs: options.retention?.terminalRetentionMs ?? DEFAULT_TERMINAL_RETENTION_MS,
     batch: options.retention?.batch ?? 1_000,
     maxBatches: options.retention?.maxBatches ?? 10,
+    retiredKinds: [...retiredKinds],
   };
   for (const field of ['succeededRetentionMs', 'terminalRetentionMs'] as const) {
     if (!Number.isSafeInteger(retention[field]) || retention[field] < 0) {
@@ -252,7 +267,9 @@ export function createScheduledHandler<Env, Ctx = unknown>(
     }
 
     const sweepDeadlineAt = Math.min(drainWithin.deadlineAt, runtime.nowMs() + budget.deadlineMs);
-    const report = await phase('drain', () => runtime.drain(budget, 'sweep', {}, drainWithin));
+    // As for recovery: jobs that ran still count when another lane's connection failed.
+    const report = emptyReport();
+    await phase('drain', () => runtime.drain(budget, 'sweep', {}, { ...drainWithin, report }));
     // Include jobs that fit the nominal sweep but cannot fit what earlier phases left.
     // This also covers a sweep that claimed nothing, and one that spent its entire window.
     const remainingSweepMs = Math.max(0, sweepDeadlineAt - runtime.nowMs());
@@ -262,23 +279,15 @@ export function createScheduledHandler<Env, Ctx = unknown>(
     const deleted = await phase('cleanup', () => runtime.cleanup(retention, within));
 
     let continued = false;
+    const progressed = report.claimed > report.errored;
 
-    if (report && report.claimed > report.errored) {
+    // A sweep that only hit errors starts nothing. One that had nothing it could run may still
+    // leave more long jobs than the handoff announced: a drain message has the time for them.
+    if (progressed || (budget.maxJobs > 0 && report.errored === 0)) {
       continued =
-        (await phase('drain', async () => {
-          let any = false;
-
-          for (const lane of runtime.lanes()) {
-            if (
-              (await runtime.hasBacklog({ lane }, within)) &&
-              (await runtime.continueDrain(lane, within))
-            ) {
-              any = true;
-            }
-          }
-
-          return any;
-        })) ?? false;
+        (await phase('drain', () =>
+          runtime.startDrains({ ...within, unannounced: !progressed }),
+        )) ?? false;
     }
 
     if (options.backlog) {
@@ -292,7 +301,7 @@ export function createScheduledHandler<Env, Ctx = unknown>(
       recovered: recovery.retrying + recovery.dead,
       recoveryReachedDeadline: recovery.reachedDeadline,
       recoveryReachedLimit: recovery.reachedLimit,
-      report: report ?? emptyReport(),
+      report,
       deleted: deleted ?? 0,
       continued,
     });

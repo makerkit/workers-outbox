@@ -14,6 +14,7 @@ import {
   cancelJob,
   deleteTenantJobs,
   insertJob,
+  insertJobs,
   replayJob,
   rescheduleNow,
   cancelJobs,
@@ -27,10 +28,16 @@ import {
   createRuntime,
   DEFAULT_PHASE_DEADLINE_MS,
   QUEUE_SEND_TIMEOUT_MS,
+  type NudgeGroup,
   type Runtime,
   type TransitionHook,
 } from './runtime';
-import { collectEnqueues, type Collected, type PendingNudges } from './transaction-scope';
+import {
+  collectEnqueues,
+  type Collected,
+  type EnqueueMany,
+  type PendingNudges,
+} from './transaction-scope';
 import { systemClock, type Clock, type LaneConnection, type QueueSender } from './types';
 
 // Distribute over jobs, preserving alternatives within each job's own deps. Inferring
@@ -63,10 +70,18 @@ export interface OutboxBaseOptions<J extends readonly AnyJob[]> {
   recordNudges?: boolean;
   /**
    * Bound for one operator action (cancel, replay, retryNow, eraseTenant, …): acquisition, SQL
-   * and close. A stalled query rejects. A stalled close discards the session but
-   * preserves a committed result. Also caps producer notifications. Default 60 s.
+   * and close. `eraseTenant` spends it per connection, not in total. A stalled query rejects. A
+   * stalled close discards the session but preserves a committed result. Also caps producer
+   * notifications. Default 60 s.
    */
   operationTimeoutMs?: number;
+  /**
+   * Usually `(promise) => ctx.waitUntil(promise)`. Queue notifications after a commit
+   * (`transaction`, `replay`, `replayMany`, `retryNow`) then run in the background instead of
+   * delaying the caller by up to 10 seconds. Belongs to one invocation, so build the outbox per
+   * invocation. A `transaction` on a handler's `ctx.db` still waits: it borrows that session.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
   /**
    * Largest payload `enqueue` accepts, in UTF-8 bytes of its JSON form; a bigger one returns
    * `invalid_payload`. Every claim reads the payload back from the hot table, so put large data in
@@ -129,7 +144,7 @@ export type EnqueueRequest<T extends AnyJob> = {
   tenantKey?: string | null;
   correlationId?: string | null;
   metadata?: Record<string, unknown>;
-  /** Milliseconds. */
+  /** Milliseconds; at most 10 years. A negative delay means now. */
   delayMs?: number;
 };
 
@@ -171,6 +186,8 @@ export const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
 export const DEFAULT_MAX_METADATA_BYTES = 256 * 1024;
 
 const MAX_ERASE_BATCH = 10_000;
+
+const MAX_DELAY_MS = 10 * 365 * 86_400_000;
 
 /** Maximum array entries accepted by one `cancelMany` or `replayMany` call. */
 export const MAX_BULK_OPERATION_IDS = 100;
@@ -292,8 +309,9 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     work: (connection: LaneConnection) => Promise<T>,
     /** An invocation's deadline, when the work runs inside one (a scheduled tick). */
     invocationDeadlineAt = Infinity,
+    timeoutMs = operationTimeoutMs,
   ): Promise<T> => {
-    const deadlineAt = Math.min(clock.nowMs() + operationTimeoutMs, invocationDeadlineAt);
+    const deadlineAt = Math.min(clock.nowMs() + timeoutMs, invocationDeadlineAt);
     const remaining = remainingBudget(clock, deadlineAt);
     const connection = await acquireConnection(() => options.connect(), clock, deadlineAt);
     if (!remaining()) {
@@ -321,9 +339,11 @@ export function createOutbox<const J extends readonly AnyJob[]>(
    */
   const collectTransaction = async <Tx extends SqlRunner, R>(
     db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
-    work: (tx: Tx, enqueue: ScopedEnqueue<J>) => Promise<R>,
+    work: (tx: Tx, enqueue: ScopedEnqueue<J>, enqueueMany: ScopedEnqueueMany<J>) => Promise<R>,
   ): Promise<Collected<R>> =>
-    producerTransaction(db, (tx) => collectEnqueues(tx, work, outbox, clock));
+    producerTransaction(db, (tx) =>
+      collectEnqueues(tx, work, { enqueue: outbox.enqueue, enqueueMany }, clock),
+    );
 
   const notificationBudgetMs = Math.min(QUEUE_SEND_TIMEOUT_MS, operationTimeoutMs);
 
@@ -336,23 +356,35 @@ export function createOutbox<const J extends readonly AnyJob[]>(
   ) => {
     if (!pending.length || !remaining()) return;
     const now = clock.nowMs();
-    const groups = new Map<number, PendingNudges>();
+    const byDelay = new Map<number, PendingNudges>();
     for (const job of pending) {
       // Later schedules and the transaction itself may have consumed the delay.
       const delay = Math.max(0, Math.ceil((job.wakeAt - now) / 1_000));
-      const group = groups.get(delay) ?? [];
+      const group = byDelay.get(delay) ?? [];
       group.push(job);
-      groups.set(delay, group);
+      byDelay.set(delay, group);
     }
-    for (const [delay, jobs] of groups) {
-      if (!remaining()) break;
-      await runtime.nudge(jobs, delay, {
-        deadlineAt,
-        remaining,
-        wakeAt: now + delay * 1000,
-        ...(handler ? { handler } : {}),
-      });
+    const groups: NudgeGroup[] = [...byDelay].map(([delaySeconds, jobs]) => ({
+      jobs,
+      delaySeconds,
+      wakeAt: now + delaySeconds * 1000,
+    }));
+    await runtime.nudgeGroups(groups, { deadlineAt, remaining, ...(handler ? { handler } : {}) });
+  };
+
+  /** The work is committed: its notification need not hold up the caller. */
+  const notifyInBackground = async (notification: Promise<void>) => {
+    try {
+      if (options.waitUntil) {
+        options.waitUntil(notification);
+
+        return;
+      }
+    } catch {
+      // The invocation it belongs to is over: nothing else keeps the notification alive.
     }
+
+    await notification;
   };
 
   const withOperatorNudge = async <T>(
@@ -369,8 +401,146 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       deadlineAt,
     );
     // The SQL committed and its connection is free. Notification uses the remaining time.
-    if (remaining()) await runtime.nudge(jobs, 0, { deadlineAt, remaining });
+    if (remaining()) {
+      await notifyInBackground(runtime.nudge(jobs, 0, { deadlineAt, remaining }));
+    }
     return result;
+  };
+
+  type Prepared = Parameters<typeof insertJobs>[1]['jobs'][number];
+
+  /** Everything `enqueue` checks before SQL. Throws on misuse, returns a refusal for bad data. */
+  const prepare = async (
+    method: 'enqueue' | 'enqueueMany',
+    job: AnyJob,
+    request: EnqueueRequest<AnyJob>,
+  ): Promise<{ row: Prepared } | { refusal: RefusedEnqueueResult }> => {
+    const {
+      tenantKey,
+      dedupeKey,
+      correlationId,
+      delayMs,
+      payload,
+      metadata: inputMetadata,
+    } = request;
+    if (tenantKey === '') {
+      throw new Error(`outbox.${method}: tenantKey must be non-empty, or null for no tenant`);
+    }
+
+    if (dedupeKey.length === 0 || dedupeKey.length > MAX_DEDUPE_KEY_LENGTH) {
+      throw new Error(`outbox.${method}: dedupeKey must be 1–${MAX_DEDUPE_KEY_LENGTH} characters`);
+    }
+
+    // Caught here, not by PostgreSQL: a failed statement would abort the caller's transaction.
+    if (
+      delayMs !== undefined &&
+      (typeof delayMs !== 'number' || Number.isNaN(delayMs) || delayMs > MAX_DELAY_MS)
+    ) {
+      throw new Error(
+        `outbox.${method}: delayMs must be a number of at most ${MAX_DELAY_MS} (10 years), got ${String(delayMs)}`,
+      );
+    }
+
+    const invalid = (issues: readonly StandardSchemaV1.Issue[]) => ({
+      refusal: { status: 'invalid_payload' as const, issues },
+    });
+
+    // Persist canonical JSON snapshots of caller input; execution parses payload once
+    // (transforms run once), and later caller mutation cannot change durable metadata.
+    const wire = toWire(payload, maxPayloadBytes, 'payload', 'maxPayloadBytes');
+    if (!wire.ok) return invalid([{ message: wire.message }]);
+
+    const metadata = toWire(inputMetadata ?? {}, maxMetadataBytes, 'metadata', 'maxMetadataBytes');
+    const validated = await job.payload['~standard'].validate(JSON.parse(wire.json) as unknown);
+    if (validated.issues) return invalid(validated.issues);
+    if (!metadata.ok) return invalid([{ message: metadata.message }]);
+
+    // toWire returns JSON.stringify output, so the first character identifies its root.
+    if (!metadata.json.startsWith('{')) {
+      return invalid([{ message: 'metadata must serialize to a JSON object' }]);
+    }
+
+    const id = generateId();
+
+    if (!isUuid(id)) {
+      throw new Error(`outbox.${method}: generateId returned ${JSON.stringify(id)}, not a UUID`);
+    }
+
+    return {
+      row: {
+        id,
+        dedupeKey,
+        wire: { payload: wire.json, metadata: metadata.json },
+        tenantKey: tenantKey ?? null,
+        correlationId: correlationId ?? null,
+        delayMs: Math.max(0, delayMs ?? 0),
+      },
+    };
+  };
+
+  const assertRegistered = (method: string, job: AnyJob) => {
+    if (registry.get(job.kind) !== job) {
+      throw new Error(
+        `outbox.${method}: job ${JSON.stringify(job.kind)} is not registered with this outbox`,
+      );
+    }
+  };
+
+  const enqueued = (
+    job: AnyJob,
+    row: { id: string; kind: string; created: boolean },
+  ): EnqueueResult => {
+    if (row.kind !== job.kind) {
+      return {
+        status: 'dedupe_conflict',
+        reason: 'kind',
+        id: row.id,
+        existingKind: row.kind,
+      };
+    }
+
+    emit({ type: 'enqueued', jobId: row.id, kind: row.kind, created: row.created });
+
+    return { status: row.created ? 'created' : 'exists', id: row.id, kind: row.kind };
+  };
+
+  const enqueueMany: EnqueueMany = async (tx, job, requests, onInserted) => {
+    assertRegistered('enqueueMany', job);
+    const results: EnqueueResult[] = [];
+    const rows: Prepared[] = [];
+    const positions: number[] = [];
+
+    // Every request is checked before the first insert.
+    for (const [position, request] of [...requests].entries()) {
+      const prepared = await prepare('enqueueMany', job, request as EnqueueRequest<AnyJob>);
+
+      if ('refusal' in prepared) {
+        results[position] = refused(job.kind, prepared.refusal);
+      } else {
+        rows.push(prepared.row);
+        positions.push(position);
+      }
+    }
+
+    const inserted = await insertJobs(tx, {
+      kind: job.kind,
+      minVersionMs: version?.mineMs ?? null,
+      jobs: rows,
+      now: clock.dbNow(),
+    });
+    let conflict: RefusedEnqueueResult | undefined;
+
+    for (const [index, row] of inserted.entries()) {
+      const result = enqueued(job, row);
+      results[positions[index]!] = result;
+      if (result.status === 'dedupe_conflict') conflict ??= result;
+    }
+
+    // A strict caller may catch the refusal and still commit the rows that did go in.
+    onInserted?.(results);
+    if (conflict) refused(job.kind, conflict);
+
+    return results;
   };
 
   const outbox: Outbox<J> = {
@@ -380,106 +550,35 @@ export function createOutbox<const J extends readonly AnyJob[]>(
       job: T,
       request: EnqueueRequest<T>,
     ): Promise<EnqueueResult> {
-      if (registry.get(job.kind) !== job) {
-        throw new Error(
-          `outbox.enqueue: job ${JSON.stringify(job.kind)} is not registered with this outbox`,
-        );
+      assertRegistered('enqueue', job);
+      const prepared = await prepare('enqueue', job, request as EnqueueRequest<AnyJob>);
+
+      if ('refusal' in prepared) {
+        return refused(job.kind, prepared.refusal);
       }
 
-      const {
-        tenantKey,
-        dedupeKey,
-        correlationId,
-        delayMs,
-        payload,
-        metadata: inputMetadata,
-      } = request;
-      if (tenantKey === '') {
-        throw new Error('outbox.enqueue: tenantKey must be non-empty, or null for no tenant');
-      }
-
-      if (dedupeKey.length === 0 || dedupeKey.length > MAX_DEDUPE_KEY_LENGTH) {
-        throw new Error(`outbox.enqueue: dedupeKey must be 1–${MAX_DEDUPE_KEY_LENGTH} characters`);
-      }
-
-      // Persist canonical JSON snapshots of caller input; execution parses payload once
-      // (transforms run once), and later caller mutation cannot change durable metadata.
-      const wire = toWire(payload, maxPayloadBytes, 'payload', 'maxPayloadBytes');
-
-      if (!wire.ok) {
-        return refused(job.kind, {
-          status: 'invalid_payload',
-          issues: [{ message: wire.message }],
-        });
-      }
-
-      const metadata = toWire(
-        inputMetadata ?? {},
-        maxMetadataBytes,
-        'metadata',
-        'maxMetadataBytes',
+      const result = enqueued(
+        job,
+        await insertJob(
+          tx,
+          { ...prepared.row, kind: job.kind, minVersionMs: version?.mineMs ?? null },
+          clock.dbNow(),
+        ),
       );
 
-      const validated = await job.payload['~standard'].validate(JSON.parse(wire.json) as unknown);
-
-      if (validated.issues) {
-        return refused(job.kind, { status: 'invalid_payload', issues: validated.issues });
-      }
-
-      if (!metadata.ok) {
-        return refused(job.kind, {
-          status: 'invalid_payload',
-          issues: [{ message: metadata.message }],
-        });
-      }
-
-      // toWire returns JSON.stringify output, so the first character identifies its root.
-      if (!metadata.json.startsWith('{')) {
-        return refused(job.kind, {
-          status: 'invalid_payload',
-          issues: [{ message: 'metadata must serialize to a JSON object' }],
-        });
-      }
-
-      const id = generateId();
-
-      if (!isUuid(id)) {
-        throw new Error(`outbox.enqueue: generateId returned ${JSON.stringify(id)}, not a UUID`);
-      }
-
-      const row = await insertJob(
-        tx,
-        {
-          id,
-          kind: job.kind,
-          dedupeKey,
-          wire: { payload: wire.json, metadata: metadata.json },
-          tenantKey: tenantKey ?? null,
-          correlationId: correlationId ?? null,
-          delayMs: Math.max(0, delayMs ?? 0),
-          minVersionMs: version?.mineMs ?? null,
-        },
-        clock.dbNow(),
-      );
-
-      if (row.kind !== job.kind) {
-        return refused(job.kind, {
-          status: 'dedupe_conflict',
-          reason: 'kind',
-          id: row.id,
-          existingKind: row.kind,
-        });
-      }
-
-      emit({ type: 'enqueued', jobId: row.id, kind: row.kind, created: row.created });
-
-      return { status: row.created ? 'created' : 'exists', id: row.id, kind: row.kind };
+      return result.status === 'dedupe_conflict' ? refused(job.kind, result) : result;
     },
+
+    enqueueMany: <T extends J[number]>(
+      tx: SqlRunner,
+      job: T,
+      requests: readonly EnqueueRequest<T>[],
+    ): Promise<EnqueueResult[]> => enqueueMany(tx, job, requests),
 
     // Nudges only after the commit resolves: a rollback must never announce a job.
     async transaction<Tx extends SqlRunner, R>(
       db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
-      work: (tx: Tx, enqueue: ScopedEnqueue<J>) => Promise<R>,
+      work: (tx: Tx, enqueue: ScopedEnqueue<J>, enqueueMany: ScopedEnqueueMany<J>) => Promise<R>,
     ): Promise<R> {
       const handler = handlerSession(db);
       const { result, pending } = await collectTransaction(db, work);
@@ -487,7 +586,14 @@ export function createOutbox<const J extends readonly AnyJob[]>(
         clock.nowMs() + notificationBudgetMs,
         handler?.deadlineAt ?? Infinity,
       );
-      await nudgePending(pending, deadlineAt, remainingBudget(clock, deadlineAt), handler);
+      const notification = nudgePending(
+        pending,
+        deadlineAt,
+        remainingBudget(clock, deadlineAt),
+        handler,
+      );
+      // A handler's session is only on loan until the handler returns.
+      await (handler ? notification : notifyInBackground(notification));
 
       return result;
     },
@@ -574,32 +680,41 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     },
 
     /** Erasure: deletes every job of one tenant, including in-flight ones. Returns the count. */
-    eraseTenant: (tenantKey: string, opts: { batch?: number } = {}) =>
-      withConnection(async (c) => {
-        const batch = opts.batch ?? 1_000;
+    eraseTenant: async (tenantKey: string, opts: { batch?: number } = {}) => {
+      const batch = opts.batch ?? 1_000;
 
-        // `removed < batch` ends the loop; a batch of 0 never could.
-        if (!Number.isInteger(batch) || batch < 1 || batch > MAX_ERASE_BATCH) {
-          throw new Error(
-            `outbox.eraseTenant: batch must be an integer in [1, ${MAX_ERASE_BATCH}], got ${batch}`,
-          );
-        }
+      // `removed < batch` ends the loop; a batch of 0 never could.
+      if (!Number.isInteger(batch) || batch < 1 || batch > MAX_ERASE_BATCH) {
+        throw new Error(
+          `outbox.eraseTenant: batch must be an integer in [1, ${MAX_ERASE_BATCH}], got ${batch}`,
+        );
+      }
 
-        let deleted = 0;
+      let deleted = 0;
 
-        for (;;) {
-          const removed = await deleteTenantJobs(c.db, { tenantKey, batch });
-          deleted += removed;
+      // Each batch commits on its own. Renew the operation's time while they succeed, so a large
+      // tenant takes as long as it takes and only a stalled batch is an error.
+      for (;;) {
+        const finished = await withConnection(async (c) => {
+          const renewAt = clock.nowMs() + operationTimeoutMs / 2;
 
-          if (removed < batch) {
-            return deleted;
-          }
-        }
-      }),
+          do {
+            const removed = await deleteTenantJobs(c.db, { tenantKey, batch });
+            deleted += removed;
+            if (removed < batch) return true;
+          } while (clock.nowMs() < renewAt);
+
+          return false;
+        });
+
+        if (finished) return deleted;
+      }
+    },
 
     [RUNTIME]: {
       ...runtime,
       withConnection,
+      operationTimeoutMs,
       collectTransaction: collectTransaction as OutboxRuntime['collectTransaction'],
       async nudgeSchedules(batches, scheduleDeadline) {
         const deadlineAt = Math.min(scheduleDeadline, clock.nowMs() + notificationBudgetMs);
@@ -633,6 +748,12 @@ export type ScopedEnqueue<J extends readonly AnyJob[], R extends EnqueueResult =
   request: EnqueueRequest<T>,
 ) => Promise<R>;
 
+/** `enqueueMany` bound to one transaction. */
+export type ScopedEnqueueMany<
+  J extends readonly AnyJob[],
+  R extends EnqueueResult = EnqueueResult,
+> = <T extends J[number]>(job: T, requests: readonly EnqueueRequest<T>[]) => Promise<R[]>;
+
 type StoreResult<F extends (...args: never[]) => Promise<unknown>> = Awaited<ReturnType<F>>;
 
 /**
@@ -647,16 +768,31 @@ export interface Outbox<
   /** Runs iff the caller's transaction commits; a duplicate `dedupeKey` returns the existing job. */
   enqueue<T extends J[number]>(tx: SqlRunner, job: T, request: EnqueueRequest<T>): Promise<R>;
   /**
+   * `enqueue` for many jobs of one kind, in one statement per 500 or so. Results are in the order
+   * of `requests`; of two with the same `dedupeKey`, the first is created. A refused request does
+   * not stop the others, except on a strict outbox, where it throws.
+   */
+  enqueueMany<T extends J[number]>(
+    tx: SqlRunner,
+    job: T,
+    requests: readonly EnqueueRequest<T>[],
+  ): Promise<R[]>;
+  /**
    * Runs `work` in `db.transaction` and nudges the jobs it created once that commits. A throw
    * rolls back and nudges nothing. Pass the top-level db, not a transaction (drizzle would open a
    * savepoint, and the nudge would precede the outer commit). Use a pool for overlapping calls.
    * With `recordNudges`, a continuation on `ctx.db` uses its handler's session. Other producers
    * need a free checkout from `connect` after commit. Notification time is capped at the lesser
-   * of 10 seconds and `operationTimeoutMs` for the whole transaction.
+   * of 10 seconds and `operationTimeoutMs` for the whole transaction, and runs in the background
+   * when `waitUntil` is configured.
    */
   transaction<Tx extends SqlRunner, Result>(
     db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
-    work: (tx: Tx, enqueue: ScopedEnqueue<J, R>) => Promise<Result>,
+    work: (
+      tx: Tx,
+      enqueue: ScopedEnqueue<J, R>,
+      enqueueMany: ScopedEnqueueMany<J, R>,
+    ) => Promise<Result>,
   ): Promise<Result>;
   /** Call after commit; bare ids go to the default lane. Never throws. */
   nudge(jobs: readonly (string | { id: string; kind: string })[]): Promise<void>;
@@ -704,11 +840,17 @@ export type OutboxRuntime = Runtime & {
   withConnection<T>(
     work: (connection: LaneConnection) => Promise<T>,
     invocationDeadlineAt?: number,
+    timeoutMs?: number,
   ): Promise<T>;
+  readonly operationTimeoutMs: number;
   /** `outbox.transaction` without its nudges, for a caller that must release its connection first. */
   collectTransaction<Tx extends SqlRunner, R>(
     db: { transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> },
-    work: (tx: Tx, enqueue: ScopedEnqueue<readonly AnyJob[]>) => Promise<R>,
+    work: (
+      tx: Tx,
+      enqueue: ScopedEnqueue<readonly AnyJob[]>,
+      enqueueMany: ScopedEnqueueMany<readonly AnyJob[]>,
+    ) => Promise<R>,
   ): Promise<Collected<R>>;
   nudgeSchedules(batches: PendingNudges[], deadlineAt: number): Promise<void>;
 };

@@ -1,5 +1,6 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 
+import { sql } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -8,7 +9,7 @@ import type { ClaimedJob } from '../store/outbox-store';
 import { defineJob, type JobContext } from '../core/define-job';
 import { ok, type HandlerOutcome } from '../core/outcome';
 import { createTestClock } from '../testing/test-clock';
-import { executeHandler } from './execute-handler';
+import { executeHandler, handlerSession } from './execute-handler';
 import { systemClock, type OutboxDb } from './types';
 
 const claimed: ClaimedJob = {
@@ -259,6 +260,56 @@ describe('Workers clocks advance at I/O boundaries', () => {
       expect(result.outcome.type).toBe('ok');
       expect(handle).toHaveBeenCalledOnce();
       expect(replaceDb).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('starts the handler on a fresh session when its own died before the first clock check', async () => {
+    const dead: OutboxDb = {
+      execute: async () => {
+        throw Object.assign(new Error('terminated'), { code: 'ECONNRESET' });
+      },
+      transaction: (fn) => fn(dead),
+    };
+    const used: string[] = [];
+    const fresh: OutboxDb = {
+      execute: async (query) => {
+        used.push(String(query === marker));
+        return [];
+      },
+      transaction: (fn) => fn(fresh),
+    };
+    const marker = sql`SELECT 'handler'`;
+    const replaceDb = vi
+      .fn(async (_toHandler: boolean) => fresh)
+      .mockRejectedValueOnce(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+    let borrowed: unknown;
+    const job = defineJob({
+      kind: claimed.kind,
+      timeoutMs: 1_000,
+      payload: z.number(),
+      handle: async (_, ctx) => {
+        borrowed = handlerSession(ctx.db)?.db === ctx.db;
+        await ctx.db.execute(marker);
+        return ok();
+      },
+    });
+    vi.stubGlobal('WebSocketPair', () => ({}));
+    try {
+      const result = await executeHandler({
+        job,
+        claimed,
+        db: dead,
+        replaceDb,
+        deps: {},
+        clock: createTestClock(),
+      });
+      expect(result.outcome.type).toBe('ok');
+      expect(borrowed).toBe(true);
+      // The check on the new session, the handler's own statement, the check after it.
+      expect(used).toEqual(['false', 'true', 'false']);
+      expect(replaceDb.mock.calls).toEqual([[true], [true]]);
     } finally {
       vi.unstubAllGlobals();
     }

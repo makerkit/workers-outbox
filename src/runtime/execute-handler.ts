@@ -23,6 +23,13 @@ export interface HandlerSession {
   discard(): void;
 }
 
+/** The database was unreachable before the handler started: the attempt ran no application code. */
+export class HandlerNotStartedError extends Error {
+  constructor(readonly original: unknown) {
+    super('no database session for the handler', { cause: original });
+  }
+}
+
 const sessions = new WeakMap<object, HandlerSession>();
 export const handlerSession = (db: object) => sessions.get(db);
 
@@ -31,8 +38,8 @@ export async function executeHandler(input: {
   job: AnyJob;
   claimed: ClaimedJob;
   db: OutboxDb;
-  /** Retire the previous session and lend the attempt a fresh one. */
-  replaceDb?: () => Promise<OutboxDb>;
+  /** Retire the previous session and lend the attempt a fresh one; `toHandler` before it starts. */
+  replaceDb?: (toHandler: boolean) => Promise<OutboxDb>;
   discardDb?: () => void;
   deps: unknown;
   clock: Clock;
@@ -46,18 +53,22 @@ export async function executeHandler(input: {
   const realDeadline = performance.now() + job.timeoutMs;
   let expired = false;
   const hasExpired = () => expired || performance.now() >= realDeadline;
-  const handlerDb = closable(input.db, hasExpired);
-  sessions.set(handlerDb.db, {
-    db: handlerDb.db,
-    deadlineAt: deadline,
-    discard() {
-      // A late bookkeeping timeout must never discard a subsequent attempt's session.
-      if (!sessions.has(handlerDb.db)) return;
-      handlerDb.close();
-      input.discardDb?.();
-    },
-  });
-  const ctx: JobContext = {
+  const lend = (db: OutboxDb) => {
+    const lent = closable(db, hasExpired);
+    sessions.set(lent.db, {
+      db: lent.db,
+      deadlineAt: deadline,
+      discard() {
+        // A late bookkeeping timeout must never discard a subsequent attempt's session.
+        if (!sessions.has(lent.db)) return;
+        lent.close();
+        input.discardDb?.();
+      },
+    });
+    return lent;
+  };
+  let handlerDb = lend(input.db);
+  let ctx: JobContext = {
     jobId: claimed.id,
     kind: claimed.kind,
     attempt: claimed.attemptNo,
@@ -77,7 +88,35 @@ export async function executeHandler(input: {
   // Deployed Workers freeze both JavaScript clocks between I/O events. A timer
   // microtask alone cannot measure CPU spent validating or running the handler.
   const workersClock = 'WebSocketPair' in globalThis;
+  /** Set while a dead session keeps the handler from starting. */
+  let lostSession: { error: unknown } | undefined;
   const refreshClock = (db: OutboxDb) => db.execute(sql`SELECT clock_timestamp()`);
+  // A clock check belongs to the timed attempt. When its session is gone, measure on a fresh one
+  // under the same timer, with one retry for a transiently unavailable replacement. Returns the
+  // replacement, if one was needed.
+  const checkClock = async (db: OutboxDb, toHandler: boolean): Promise<OutboxDb | undefined> => {
+    try {
+      await refreshClock(db);
+      return undefined;
+    } catch (error) {
+      if (hasExpired()) return undefined;
+      if (toHandler) lostSession = { error };
+      if (!input.replaceDb) throw error;
+
+      for (let attempt = 0; !hasExpired(); attempt++) {
+        try {
+          const fresh = await input.replaceDb(toHandler);
+          if (!hasExpired()) await refreshClock(fresh);
+          return fresh;
+        } catch (replacementError) {
+          if (hasExpired()) return undefined;
+          if (attempt > 0 || !isTransientDbError(replacementError)) throw replacementError;
+          await input.clock.sleep(Math.min(250, ctx.remainingMs()));
+        }
+      }
+      return undefined;
+    }
+  };
   // Armed before the attempt starts: a synchronous validator runs before `run`'s first await, and
   // must count against `timeoutMs` (and `ctx.deadline`) like the rest of the attempt.
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -88,10 +127,26 @@ export async function executeHandler(input: {
     }, job.timeoutMs);
   });
 
+  /** What `ctx.db` runs on. */
+  let sessionDb = input.db;
   const run = (async (): Promise<Settled> => {
     const validated = await validatePayload(job, claimed.payload);
 
-    if (workersClock && !hasExpired()) await refreshClock(input.db);
+    if (workersClock && !hasExpired()) {
+      let fresh: OutboxDb | undefined;
+      try {
+        fresh = await checkClock(input.db, true);
+      } catch (error) {
+        throw new HandlerNotStartedError(error);
+      }
+      if (fresh && !hasExpired()) {
+        handlerDb.close();
+        handlerDb = lend(fresh);
+        sessionDb = fresh;
+        ctx = { ...ctx, db: handlerDb.db };
+        lostSession = undefined;
+      }
+    }
     if (hasExpired()) {
       // The attempt was already abandoned: starting the handler now would be a new, unfenced run.
       return { settled: 'timeout' };
@@ -114,27 +169,8 @@ export async function executeHandler(input: {
       (result.settled === 'value' || result.settled === 'error') &&
       !hasExpired()
     ) {
-      try {
-        await refreshClock(input.db);
-      } catch (error) {
-        // The handler may have caught the error that discarded its connection. Keep
-        // its result while measuring elapsed time on a fresh session, under the same timer.
-        if (hasExpired()) return result;
-        if (!input.replaceDb) throw error;
-        // This clock check still belongs to the timed attempt. Give a transiently
-        // unavailable replacement one retry without starting the handler again.
-        for (let attempt = 0; !hasExpired(); attempt++) {
-          try {
-            const fresh = await input.replaceDb();
-            if (!hasExpired()) await refreshClock(fresh);
-            break;
-          } catch (replacementError) {
-            if (hasExpired()) break;
-            if (attempt > 0 || !isTransientDbError(replacementError)) throw replacementError;
-            await input.clock.sleep(Math.min(250, ctx.remainingMs()));
-          }
-        }
-      }
+      // The handler may have caught the error that discarded its connection: keep its result.
+      await checkClock(sessionDb, false);
     }
     return result;
   });
@@ -157,6 +193,9 @@ export async function executeHandler(input: {
       ),
       input.clock.sleep(job.graceMs).then(() => false),
     ]);
+
+    // The whole attempt went into reconnecting: that is the database's timeout, not the handler's.
+    if (lostSession) throw new HandlerNotStartedError((lostSession as { error: unknown }).error);
 
     return { outcome: { type: 'timeout' }, runaway: !unwound };
   }
