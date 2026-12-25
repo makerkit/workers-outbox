@@ -72,7 +72,8 @@ export async function untilDeadline<T>(
 export async function settledWithin<T>(work: Promise<T>, ms: number): Promise<Bounded<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<{ done: false }>((resolve) => {
-    timer = setTimeout(() => resolve({ done: false }), Math.max(0, ms));
+    // Node can fire a timer up to 1 ms early by Date.now(), which would leave a spent budget with 1 ms.
+    timer = setTimeout(() => resolve({ done: false }), Math.max(0, ms) + 1);
   });
 
   try {
