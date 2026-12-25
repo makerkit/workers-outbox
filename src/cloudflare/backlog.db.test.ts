@@ -7,11 +7,13 @@ import type { LaneConnection, OutboxMessage } from '../runtime/types';
 import { defineJob } from '../core/define-job';
 import { ok } from '../core/outcome';
 import { queryRows } from '../drizzle/catalog';
-import { createOutbox } from '../runtime/create-outbox';
+import { createOutbox, RUNTIME } from '../runtime/create-outbox';
 import {
   laneConnector,
+  pgFault,
   recordingEvents,
   recordingQueue,
+  SqlFaults,
   testClock,
 } from '../runtime/runtime-harness.test-support';
 import { testDrivers, type TestDriver } from '../test-support/drivers';
@@ -169,6 +171,47 @@ describe.each(testDrivers())('backlog without nudges on $name', ({ create }) => 
     for (let hop = 0; hop < 30 && (await t.deliver()) > 0; hop++);
     expect(await t.statuses()).toEqual([{ status: 'succeeded', count: 900 }]);
   });
+
+  it.each(['a', 'b', 'c'])(
+    'starts the other lanes when the check of lane %s fails',
+    async (bad) => {
+      const faults = new SqlFaults();
+      const events = recordingEvents();
+      const { queue, sent } = recordingQueue();
+      const jobs = ['a', 'b', 'c'].map((lane) =>
+        defineJob({
+          kind: lane,
+          lane,
+          payload: z.number(),
+          timeoutMs: 1_000,
+          handle: async () => ok(),
+        }),
+      );
+      const outbox = createOutbox({
+        jobs,
+        queue: { a: queue, b: queue, c: queue },
+        connect: laneConnector(driver, faults).connect,
+        events: events.sink,
+      });
+      for (const job of jobs) {
+        await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey: job.kind });
+      }
+      // One check per lane, in order.
+      const position = ['a', 'b', 'c'].indexOf(bad);
+      let seen = 0;
+      faults.failNext(
+        { test: (text: string) => /AS due\s*$/.test(text) && seen++ === position } as RegExp,
+        () => pgFault('57014'),
+      );
+      await outbox[RUNTIME].startDrains();
+      expect(sent.map(({ message }) => message.type === 'drain' && message.lane)).toEqual(
+        ['a', 'b', 'c'].filter((lane) => lane !== bad),
+      );
+      expect(events.of('infra_error')).toMatchObject([
+        { operation: 'backlog_check', dbCode: '57014' },
+      ]);
+    },
+  );
 
   it('opens no connection per lane to find out there is nothing to do', async () => {
     let connects = 0;

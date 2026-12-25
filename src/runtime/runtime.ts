@@ -1731,37 +1731,56 @@ export function createRuntime(config: RuntimeConfig) {
   async function startDrains(options: { deadlineAt?: number; unannounced?: boolean } = {}) {
     const deadlineAt = phaseDeadline(options);
     const waiting: string[] = [];
+    let failure: { error: unknown } | undefined;
 
-    await onOneLane('backlog check', deadlineAt, async (db) => {
-      for (const lane of registry.lanes()) {
-        const kinds = kindFilter(Number.POSITIVE_INFINITY, { lane });
-        const due = await hasDueJobs(db, {
-          ...gate,
-          kinds,
+    const check = async (db: OutboxDb, lane: string) => {
+      const kinds = kindFilter(Number.POSITIVE_INFINITY, { lane });
+      const due = await hasDueJobs(db, {
+        ...gate,
+        kinds,
+        now: clock.dbNow(),
+        ...(options.unannounced ? { nudgeCooldownMs: HANDOFF_COOLDOWN_MS } : {}),
+      });
+      if (!due) return;
+
+      const active =
+        queueFor(lane) !== undefined &&
+        (await hasActiveDrain(db, {
+          kinds: kinds.map((k) => k.kind),
+          windowMs: DRAIN_ACTIVE_MS,
           now: clock.dbNow(),
-          ...(options.unannounced ? { nudgeCooldownMs: HANDOFF_COOLDOWN_MS } : {}),
-        });
-        if (!due) continue;
+        }));
 
-        const active =
-          queueFor(lane) !== undefined &&
-          (await hasActiveDrain(db, {
-            kinds: kinds.map((k) => k.kind),
-            windowMs: DRAIN_ACTIVE_MS,
-            now: clock.dbNow(),
-          }));
-
-        if (active) {
-          emit({ type: 'continuation_skipped', lane, reason: 'already_draining' });
-        } else {
-          waiting.push(lane);
-        }
+      if (active) {
+        emit({ type: 'continuation_skipped', lane, reason: 'already_draining' });
+      } else {
+        waiting.push(lane);
       }
-    });
+    };
+
+    // The lanes share a connection, not each other's failures.
+    try {
+      await onOneLane('backlog check', deadlineAt, async (db) => {
+        for (const lane of registry.lanes()) {
+          try {
+            await check(db, lane);
+          } catch (error) {
+            failure ??= { error };
+          }
+        }
+      });
+    } catch (error) {
+      failure ??= { error };
+    }
 
     let started = false;
     for (const lane of waiting) {
       if (await continueDrain(lane, options)) started = true;
+    }
+
+    if (failure) {
+      if (!started) throw failure.error;
+      emit({ type: 'infra_error', operation: 'backlog_check', ...dbFault(failure.error) });
     }
 
     return started;

@@ -138,10 +138,10 @@ export function createScheduledHandler<Env, Ctx = unknown>(
     terminalRetentionMs: options.retention?.terminalRetentionMs ?? DEFAULT_TERMINAL_RETENTION_MS,
     batch: options.retention?.batch ?? 1_000,
     maxBatches: options.retention?.maxBatches ?? 10,
-    retiredKinds: options.retention?.retiredKinds ?? [],
+    retiredKinds: [...(options.retention?.retiredKinds ?? [])],
   };
   if (
-    !Array.isArray(retention.retiredKinds) ||
+    !Array.isArray(options.retention?.retiredKinds ?? []) ||
     retention.retiredKinds.some((kind) => typeof kind !== 'string' || kind === '')
   ) {
     throw new Error(
