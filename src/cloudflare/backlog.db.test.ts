@@ -9,6 +9,7 @@ import { ok } from '../core/outcome';
 import { queryRows } from '../drizzle/catalog';
 import { createOutbox, RUNTIME } from '../runtime/create-outbox';
 import {
+  connectionReset,
   laneConnector,
   pgFault,
   recordingEvents,
@@ -212,6 +213,51 @@ describe.each(testDrivers())('backlog without nudges on $name', ({ create }) => 
       ]);
     },
   );
+
+  it('destroys a session that dies during the check, and starts the lanes already checked', async () => {
+    const faults = new SqlFaults();
+    const { queue, sent } = recordingQueue();
+    const ends: string[] = [];
+    const base = laneConnector(driver, faults);
+    const jobs = ['a', 'b', 'c'].map((lane) =>
+      defineJob({
+        kind: lane,
+        lane,
+        payload: z.number(),
+        timeoutMs: 1_000,
+        handle: async () => ok(),
+      }),
+    );
+    const outbox = createOutbox({
+      jobs,
+      queue: { a: queue, b: queue, c: queue },
+      connect: async () => {
+        const connection = await base.connect();
+        return {
+          ...connection,
+          close: () => {
+            ends.push('close');
+            return connection.close();
+          },
+          destroy: () => {
+            ends.push('destroy');
+            return connection.destroy();
+          },
+        };
+      },
+    });
+    for (const job of jobs) {
+      await outbox.enqueue(driver.db, job, { payload: 1, dedupeKey: job.kind });
+    }
+    let seen = 0;
+    faults.failNext(
+      { test: (text: string) => /AS due\s*$/.test(text) && seen++ === 1 } as RegExp,
+      connectionReset,
+    );
+    expect(await outbox[RUNTIME].startDrains()).toBe(true);
+    expect(sent.map(({ message }) => message.type === 'drain' && message.lane)).toEqual(['a']);
+    expect(ends).toEqual(['destroy']);
+  });
 
   it('opens no connection per lane to find out there is nothing to do', async () => {
     let connects = 0;

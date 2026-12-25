@@ -510,9 +510,13 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
     expect(() =>
       createScheduledHandler(() => outbox, { retention: { retiredKinds: [''] } }),
     ).toThrow(/retiredKinds/);
-    expect(() =>
-      createScheduledHandler(() => outbox, { retention: { retiredKinds: 'gone' as never } }),
-    ).toThrow(/retiredKinds/);
+    for (const retiredKinds of ['gone', { 0: 'gone', length: 1 }, new Set(['gone']), [1]]) {
+      expect(() =>
+        createScheduledHandler(() => outbox, {
+          retention: { retiredKinds: retiredKinds as never },
+        }),
+      ).toThrow(/must be an array of non-empty strings/);
+    }
   });
 
   it('bounds what a handler can store as a code or a reason', async () => {

@@ -1765,6 +1765,8 @@ export function createRuntime(config: RuntimeConfig) {
           try {
             await check(db, lane);
           } catch (error) {
+            // A dead session can't check the rest, and must be destroyed rather than closed.
+            if (isConnectionError(error)) throw error;
             failure ??= { error };
           }
         }

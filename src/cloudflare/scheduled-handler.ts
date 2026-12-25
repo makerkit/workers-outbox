@@ -133,21 +133,22 @@ export function createScheduledHandler<Env, Ctx = unknown>(
     );
   }
 
-  const retention = {
-    succeededRetentionMs: options.retention?.succeededRetentionMs ?? DEFAULT_SUCCEEDED_RETENTION_MS,
-    terminalRetentionMs: options.retention?.terminalRetentionMs ?? DEFAULT_TERMINAL_RETENTION_MS,
-    batch: options.retention?.batch ?? 1_000,
-    maxBatches: options.retention?.maxBatches ?? 10,
-    retiredKinds: [...(options.retention?.retiredKinds ?? [])],
-  };
+  const retiredKinds = options.retention?.retiredKinds ?? [];
   if (
-    !Array.isArray(options.retention?.retiredKinds ?? []) ||
-    retention.retiredKinds.some((kind) => typeof kind !== 'string' || kind === '')
+    !Array.isArray(retiredKinds) ||
+    retiredKinds.some((kind) => typeof kind !== 'string' || kind === '')
   ) {
     throw new Error(
       'createScheduledHandler: retention.retiredKinds must be an array of non-empty strings',
     );
   }
+  const retention = {
+    succeededRetentionMs: options.retention?.succeededRetentionMs ?? DEFAULT_SUCCEEDED_RETENTION_MS,
+    terminalRetentionMs: options.retention?.terminalRetentionMs ?? DEFAULT_TERMINAL_RETENTION_MS,
+    batch: options.retention?.batch ?? 1_000,
+    maxBatches: options.retention?.maxBatches ?? 10,
+    retiredKinds: [...retiredKinds],
+  };
   for (const field of ['succeededRetentionMs', 'terminalRetentionMs'] as const) {
     if (!Number.isSafeInteger(retention[field]) || retention[field] < 0) {
       throw new Error(`createScheduledHandler: retention.${field} must be a non-negative integer`);
