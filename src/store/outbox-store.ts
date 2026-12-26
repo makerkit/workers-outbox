@@ -260,6 +260,166 @@ export async function claimDue(
   return rows.map(toClaimedJob);
 }
 
+// Spelled exactly as job_fair_due_idx has them: no other index matches these conditions, so a
+// misestimate can't send the planner through a tenant's backlog (see 0003_tenant_fairness).
+const fairTenant = sql`COALESCE(j.tenant_key, '') COLLATE "C"`;
+const fairDue = sql`COALESCE(j.next_attempt_at, j.available_at)`;
+// Pending or retrying.
+const isWaiting = sql`j.lease_token IS NULL AND j.finished_at IS NULL`;
+
+const FAIR_HEADS = 16;
+
+export type FairClaimResult =
+  | { result: 'claimed'; job: ClaimedJob; cursor: string }
+  /**
+   * `locked`: peers hold the oldest jobs of the tenant in `cursor`. `advanced`: `maxTenants` had
+   * nothing due, so resume after `cursor`. `dry`: no tenant has a due job this worker may claim.
+   */
+  | { result: 'locked' | 'advanced' | 'dry'; cursor: string | null };
+
+/**
+ * Claims the oldest due job of the next tenant after `cursor`, in key order and wrapping around.
+ * Untenanted jobs take turns as one tenant, `''`. A null cursor starts at the first tenant.
+ * Requires job_fair_due_idx: without it the result is the same, but each claim scans the backlog.
+ */
+export async function claimFair(
+  db: SqlRunner,
+  input: {
+    kinds: readonly KindFilter[];
+    cursor: string | null;
+    /** Tenants to look at before giving up with `advanced`. */
+    maxTenants: number;
+    trigger: AttemptTrigger;
+    leaseToken: string;
+    now: Date | null;
+    version?: VersionGate;
+  },
+): Promise<FairClaimResult> {
+  const claimable = input.kinds.filter((k) => k.fits);
+
+  if (claimable.length === 0) {
+    return { result: 'dry', cursor: input.cursor };
+  }
+
+  const cursor = sql`${input.cursor}::text COLLATE "C"`;
+  const nextTenant = (after: SQL) => sql`(
+              SELECT min(p.tenant) FROM k CROSS JOIN LATERAL (
+                SELECT ${fairTenant} AS tenant FROM "outbox"."job" j
+                WHERE j.kind = k.kind AND ${isWaiting}${after}
+                ORDER BY ${fairTenant} LIMIT 1
+              ) p
+            )`;
+  // The version gate filters here, or an old worker would keep stopping at a tenant it can't serve.
+  const dueJobs = (tenant: SQL, limit: number) => sql`
+                SELECT j.id, ${fairDue} AS due_at, j.created_at FROM "outbox"."job" j
+                WHERE j.kind = k.kind AND ${isWaiting} AND ${fairTenant} = ${tenant}
+                  AND ${fairDue} <= (SELECT t FROM clock)${versionClause(sql`j`, input.version)}
+                ORDER BY ${fairDue}, j.created_at, j.id LIMIT ${sql.raw(String(limit))}`;
+
+  const rows = await queryRows<
+    ClaimedRow & { result: FairClaimResult['result']; cursor: string | null }
+  >(
+    db,
+    sql`WITH RECURSIVE clock AS (SELECT ${dbNow(input.now)} AS t),
+        -- The limit only tells the planner the row count: its default of 100 can trigger JIT.
+        k AS (SELECT * FROM ${kindsTable(claimable)} LIMIT ${sql.raw(String(claimable.length))}),
+        walk (tenant, due, visited, wrapped) AS (
+          SELECT ${cursor}, false, 0, false
+          UNION ALL
+          SELECT s.tenant,
+                 EXISTS (SELECT 1 FROM k CROSS JOIN LATERAL (${dueJobs(sql`s.tenant`, 1)}) d),
+                 w.visited + 1, w.wrapped OR s.wraps
+          FROM walk w
+          CROSS JOIN LATERAL (
+            SELECT COALESCE(a.tenant, CASE WHEN NOT w.wrapped THEN ${nextTenant(sql``)} END) AS tenant,
+                   a.tenant IS NULL AS wraps
+            FROM (SELECT ${nextTenant(sql` AND ${fairTenant} > w.tenant`)} AS tenant) a
+            OFFSET 0 -- a fence: without it the planner repeats both lookups at every use of s
+          ) s
+          WHERE NOT w.due AND w.visited < ${input.maxTenants}::int AND s.tenant IS NOT NULL
+            -- Back at the start. With a null cursor there is no start: go on until the keys run out.
+            AND NOT COALESCE(w.wrapped AND w.tenant >= ${cursor}, false)
+        ),
+        stop AS MATERIALIZED (SELECT * FROM walk ORDER BY visited DESC LIMIT 1),
+        -- Several candidates, so workers on the same tenant don't all wait on one row.
+        heads AS MATERIALIZED (
+          SELECT h.* FROM stop CROSS JOIN k CROSS JOIN LATERAL (${dueJobs(sql`stop.tenant`, FAIR_HEADS)}) h
+          WHERE stop.due
+          ORDER BY h.due_at, h.created_at, h.id LIMIT ${sql.raw(String(FAIR_HEADS))}
+        ),
+        picked AS (
+          -- LATERAL locks one candidate at a time, in order, each through the primary key.
+          SELECT l.id FROM (SELECT * FROM heads ORDER BY due_at, created_at, id) h CROSS JOIN LATERAL (
+            SELECT j.id FROM "outbox"."job" j
+            -- Rechecked after the lock. CASE hides it from index matching: only the primary key fits.
+            WHERE j.id = h.id
+              AND CASE WHEN ${isWaiting} AND ${fairDue} <= (SELECT t FROM clock) THEN true ELSE false END
+            FOR UPDATE SKIP LOCKED
+          ) l
+          LIMIT 1
+        ),
+        ${claimAndOpenAttempt(input.leaseToken, input.trigger)}
+        SELECT stop.tenant AS cursor,
+          CASE
+            WHEN c.id IS NOT NULL THEN 'claimed'
+            WHEN stop.due THEN 'locked'
+            WHEN stop.visited >= ${input.maxTenants}::int THEN 'advanced'
+            ELSE 'dry'
+          END AS result,
+          c.*
+        FROM stop LEFT JOIN claimed c ON true`,
+  );
+  const row = firstRow(rows, 'claimFair');
+
+  if (row.result === 'claimed') {
+    return { result: 'claimed', job: toClaimedJob(row), cursor: row.tenant_key ?? '' };
+  }
+
+  return { result: row.result, cursor: row.result === 'dry' ? input.cursor : row.cursor };
+}
+
+// Enough to find this lane's latest job past a busy neighbour's, without reading its history.
+const FAIR_START_SCAN = 200;
+
+/**
+ * Where a worker with no cursor joins the rotation: after the tenant most recently claimed, or else
+ * finished. `indexReady` is false while the planner can't use job_fair_due_idx: missing, INVALID or too new.
+ */
+export async function readFairStart(
+  db: SqlRunner,
+  input: { kinds: readonly string[]; now: Date | null },
+): Promise<{ indexReady: boolean; cursor: string | null }> {
+  const kinds = textArray(input.kinds);
+  const scan = sql.raw(String(FAIR_START_SCAN));
+  const terminal = sql.raw(TERMINAL_STATUSES.map((status) => `'${status}'`).join(', '));
+  const rows = await queryRows<{ index_ready: boolean; cursor: string | null }>(
+    db,
+    sql`WITH clock AS (SELECT ${dbNow(input.now)} AS t)
+        SELECT EXISTS (
+          SELECT 1 FROM pg_index i
+          WHERE i.indexrelid = to_regclass('"outbox"."job_fair_due_idx"') AND i.indisvalid
+            -- A plain build can stay hidden from the planner until older transactions end.
+            AND (NOT i.indcheckxmin OR age(i.xmin) > age(pg_snapshot_xmin(pg_current_snapshot())::xid))
+        ) AS index_ready,
+        COALESCE(
+          -- By claim time, not lease end: one long lease would stay the "latest" for minutes.
+          (SELECT r.tenant FROM (
+             SELECT ${fairTenant} AS tenant, j.kind, j.updated_at FROM "outbox"."job" j
+             WHERE j.status = 'processing' AND j.leased_until > (SELECT t FROM clock)
+             ORDER BY j.leased_until DESC LIMIT ${scan}
+           ) r WHERE r.kind = ANY(${kinds}) ORDER BY r.updated_at DESC LIMIT 1),
+          (SELECT r.tenant FROM unnest(ARRAY[${terminal}]) AS s(status) CROSS JOIN LATERAL (
+             SELECT ${fairTenant} AS tenant, j.kind, j.finished_at FROM "outbox"."job" j
+             WHERE j.status = s.status AND j.status IN (${terminal})
+             ORDER BY j.finished_at DESC LIMIT ${scan}
+           ) r WHERE r.kind = ANY(${kinds}) ORDER BY r.finished_at DESC LIMIT 1)
+        ) AS cursor`,
+  );
+  const row = firstRow(rows, 'readFairStart');
+
+  return { indexReady: row.index_ready, cursor: row.cursor };
+}
+
 /** Never claims a substitute; each id's diagnosis reads the pre-claim snapshot. */
 export async function claimByIds(
   db: SqlRunner,

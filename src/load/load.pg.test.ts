@@ -8,9 +8,11 @@ import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 
+import { createQueueHandler } from '../cloudflare';
 import { defineJob, fail, ok, retry } from '../index';
 import { createPgPoolConnector } from '../pg/index';
 import { createOutbox, RUNTIME } from '../runtime/create-outbox';
+import { OUTBOX_FAIRNESS_MIGRATION } from '../sql';
 import { claimDue } from '../store/outbox-store';
 import { pgSuiteDrivers, pgUrls, type PgDriver } from '../test-support/drivers';
 
@@ -275,6 +277,83 @@ describe.skipIf(!enabled).each(pgSuiteDrivers())('load on $name', ({ create }) =
       'peak connections': `${peakConnections} / ${WORKERS * LANES} lanes`,
     };
   });
+
+  it.each([false, true])(
+    `50 small tenants behind ${JOBS} queued nudges of one tenant, fairness: %s`,
+    async (fair) => {
+      for (const statement of OUTBOX_FAIRNESS_MIGRATION.statements) {
+        await driver.pool.query(statement);
+      }
+      const finished: (string | null)[] = [];
+      const job = defineJob({
+        kind: 'load.fair',
+        payload: z.null(),
+        timeoutMs: 30_000,
+        handle: async (_, ctx) => {
+          await sleep(HANDLER_MS);
+          finished.push(ctx.tenantKey);
+
+          return ok();
+        },
+      });
+      const events = eventCounter();
+      const outbox = () =>
+        createOutbox({
+          jobs: [job],
+          connect: createPgPoolConnector(pool),
+          events: events.sink,
+          ...(fair ? { fairness: { lanes: ['default'] } } : {}),
+        });
+      await driver.pool.query(
+        `INSERT INTO "outbox"."job" (id, kind, dedupe_key, payload, tenant_key, created_at)
+         SELECT gen_random_uuid(), 'load.fair', 'f' || g, 'null',
+                CASE WHEN g <= $1 THEN 'noisy' ELSE 'small-' || g END,
+                now() - interval '1 minute' + g * interval '1 ms'
+         FROM generate_series(1, $1::int + 50) AS g`,
+        [JOBS],
+      );
+      await driver.pool.query('ANALYZE "outbox"."job"');
+      // Delivered in the order they were sent, in batches of ten, as Cloudflare roughly does.
+      const queue = await query<{ id: string }>(
+        'SELECT id FROM "outbox"."job" ORDER BY created_at',
+      );
+      let retried = 0;
+      const started = performance.now();
+
+      await Promise.all(
+        Array.from({ length: WORKERS }, async () => {
+          const consume = createQueueHandler(outbox);
+          while (queue.length > 0) {
+            const messages = queue.splice(0, 10).map(({ id }) => ({
+              body: { v: 1, type: 'nudge', ids: [id] },
+              attempts: 1,
+              ack: () => undefined,
+              retry: () => retried++,
+            }));
+            await consume({ queue: 'outbox', messages }, {}, {});
+          }
+        }),
+      );
+
+      const elapsed = performance.now() - started;
+      await driver.pool.query('DROP INDEX "outbox"."job_fair_due_idx"');
+      const lastSmall = finished.findLastIndex((tenant) => tenant !== 'noisy') + 1;
+      summary[`one noisy tenant, fairness ${fair ? 'on' : 'off'}`] = {
+        'last small tenant served': `${lastSmall} of ${finished.length}`,
+        throughput: `${Math.round(finished.length / (elapsed / 1_000))} jobs/s`,
+        'nudges that found no job': events.count('nudge_miss'),
+        fallbacks: events.count('fairness_fallback'),
+      };
+
+      expect(finished).toHaveLength(JOBS + 50);
+      expect(await statusCounts()).toEqual({ succeeded: JOBS + 50 });
+      expect(retried).toBe(0);
+      expect(events.count('infra_error')).toBe(0);
+      // Half of all jobs go to the rotation. Each consumer keeps its own place in it.
+      if (fair) expect(lastSmall).toBeLessThan(50 * 2 * WORKERS);
+      else expect(lastSmall).toBeGreaterThan(JOBS);
+    },
+  );
 
   it(`a crash backlog of ${CRASHED} expired leases recovers within the budget, then runs`, async () => {
     const calls = new Map<number, number>();

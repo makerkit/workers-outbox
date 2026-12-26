@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { v7 as uuidv7 } from 'uuid';
+import { expect, vi } from 'vitest';
 
 import type { Transition } from '../core/transition';
 import type { SqlRunner } from '../drizzle/catalog';
@@ -118,4 +119,24 @@ export function storeHelpers(db: () => SqlRunner) {
   };
 
   return { jobRow, attempts, enqueue, claimOne, settleAs };
+}
+
+/**
+ * Waits until the planner may use every index. A plain CREATE INDEX over recently updated rows stays
+ * hidden from it while an older transaction is open, in any database: parallel test files have those.
+ */
+export async function untilIndexesUsable(db: SqlRunner) {
+  await vi.waitFor(
+    async () => {
+      const hidden = await queryRows(
+        db,
+        sql`
+          SELECT i.indexrelid::regclass::text AS name FROM pg_index i
+          WHERE i.indrelid = 'outbox.job'::regclass AND i.indcheckxmin
+            AND age(i.xmin) <= age(pg_snapshot_xmin(pg_current_snapshot())::xid)`,
+      );
+      expect(hidden).toEqual([]);
+    },
+    { timeout: 10_000, interval: 20 },
+  );
 }

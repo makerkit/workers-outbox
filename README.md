@@ -58,17 +58,17 @@ This library keeps the job in your Postgres and uses Cloudflare only to wake it 
 
 **Not a good fit:**
 
-| If you need…                                                    | Because                                                                                                          | Consider                                                    |
-| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| A side effect with no database write to tie it to               | There is no transaction to join; the outbox only adds a round trip                                               | Cloudflare Queues directly                                  |
-| D1, Durable Objects or another database                         | Postgres only, and Drizzle only in v1                                                                            | Queues, Durable Object alarms                               |
-| Multi-step workflows: durable steps, sleeps, waiting for events | One job is one handler call; there are no checkpoints inside it                                                  | Cloudflare Workflows, DBOS, or a chain of jobs (see below)  |
-| Jobs longer than 10 minutes                                     | `defineJob` rejects `timeoutMs` over 10 min, so every attempt fits one 15-min invocation                         | Split the work into smaller jobs, or use Workflows          |
-| Strict ordering per key                                         | Jobs run in due-time order, not FIFO per entity                                                                  | Make handlers order-independent (versions, last-write-wins) |
-| Priority, per-tenant fairness, per-kind concurrency/rate limits | Deferred; not in v1                                                                                              | Lanes for isolation; a rate limiter in your handler         |
-| Exactly-once side effects with a provider that can't dedupe     | A crash after the call but before settling re-runs the handler                                                   | A provider with idempotency keys, or a dedupe table         |
-| Large payloads                                                  | Payloads live in the hot job table; 256 KiB cap by default                                                       | Store the data in R2, enqueue its key                       |
-| Thousands of jobs per second, sustained                         | Throughput grows with Postgres connections, and each job is several writes to one table in your primary database | A dedicated queue or streaming system                       |
+| If you need…                                                    | Because                                                                                                          | Consider                                                                                           |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| A side effect with no database write to tie it to               | There is no transaction to join; the outbox only adds a round trip                                               | Cloudflare Queues directly                                                                         |
+| D1, Durable Objects or another database                         | Postgres only, and Drizzle only in v1                                                                            | Queues, Durable Object alarms                                                                      |
+| Multi-step workflows: durable steps, sleeps, waiting for events | One job is one handler call; there are no checkpoints inside it                                                  | Cloudflare Workflows, DBOS, or a chain of jobs (see below)                                         |
+| Jobs longer than 10 minutes                                     | `defineJob` rejects `timeoutMs` over 10 min, so every attempt fits one 15-min invocation                         | Split the work into smaller jobs, or use Workflows                                                 |
+| Strict ordering per key                                         | Jobs run in due-time order, not FIFO per entity                                                                  | Make handlers order-independent (versions, last-write-wins)                                        |
+| Priority, per-tenant caps, per-kind concurrency/rate limits     | Deferred; not in v1                                                                                              | [Tenant fairness](#tenant-fairness) for turns; lanes for isolation; a rate limiter in your handler |
+| Exactly-once side effects with a provider that can't dedupe     | A crash after the call but before settling re-runs the handler                                                   | A provider with idempotency keys, or a dedupe table                                                |
+| Large payloads                                                  | Payloads live in the hot job table; 256 KiB cap by default                                                       | Store the data in R2, enqueue its key                                                              |
+| Thousands of jobs per second, sustained                         | Throughput grows with Postgres connections, and each job is several writes to one table in your primary database | A dedicated queue or streaming system                                                              |
 
 ## Install
 
@@ -364,7 +364,7 @@ In a `run` schedule, a strict refusal fails the whole occurrence (rolled back, `
 - `{ status: 'dedupe_conflict', reason: 'kind', existingKind }`. The key exists for a different job kind.
 - `{ status: 'invalid_payload', issues }`. The payload failed its schema, or is over `maxPayloadBytes` (default 256 KiB) as JSON: store large data elsewhere (e.g. R2) and enqueue its key.
 
-Use well-formed Unicode without NUL characters for `tenantKey`, `dedupeKey` and `correlationId`. Invalid identifiers throw even in lenient mode. Otherwise two distinct strings could be stored as the same key.
+Use well-formed Unicode without NUL characters for `tenantKey`, `dedupeKey` and `correlationId`, and at most 512 characters for `tenantKey` and `dedupeKey`. Invalid identifiers throw even in lenient mode. Otherwise two distinct strings could be stored as the same key.
 
 With a node-postgres pool, `outbox.transaction` owns the checkout from `BEGIN` through release, including with Drizzle’s `withReplicas()` router. It discards the checkout after a client read timeout, fatal session error or uncertain rollback. A custom adapter that exposes only `transaction(fn)` owns its checkout and cleanup.
 
@@ -772,6 +772,44 @@ export default {
 
 Every consumer invocation holds connections, so peak outbox connections are about `lanes × (sum of max_concurrency) + lanes` for cron. Here that's 1 × (2 + 1) + 1 = 4. Keep it under your Hyperdrive origin limit and Postgres `max_connections`, after your app's own traffic.
 
+## Tenant fairness
+
+Jobs normally run oldest first, so one tenant's import of 50,000 jobs delays everyone behind it. On the lanes you list, tenants take turns instead:
+
+```ts
+// src/outbox.ts
+import { createOutbox } from '@makerkit/workers-outbox';
+import { createPgConnector } from '@makerkit/workers-outbox/pg';
+
+import { welcomeEmail } from './jobs';
+import { createMailer } from './mailer';
+
+export const outboxFor = (env: Env) =>
+  createOutbox({
+    jobs: [welcomeEmail],
+    connect: createPgConnector(env.OUTBOX_DB.connectionString),
+    queue: env.OUTBOX_QUEUE,
+    deps: { mailer: createMailer(env) },
+    fairness: { lanes: ['default'] },
+  });
+```
+
+- **Queue nudges** run the job they name, then one job of the next waiting tenant. A small tenant waits for about two jobs per waiting tenant on each connection, not for the whole backlog.
+- **Drain messages and cron sweeps** give every job to the next waiting tenant.
+- Jobs without a `tenantKey` share one turn, as if they were one tenant.
+
+It shares turns, not time. It never interrupts a job, so a tenant whose slow jobs hold every connection still makes others wait. Put slow kinds in their own [lane](#lanes-isolating-slow-jobs). Every second job still follows the order of the nudges, so a tenant that sends many gets more than an equal share. There is no cap per tenant.
+
+**Set it up in this order:**
+
+1. Apply `OUTBOX_FAIRNESS_MIGRATION` (`0003_tenant_fairness`) from `./sql`. It adds one index and doesn't need `0002_performance_indexes`. The advice on concurrent builds and `drizzle-kit push` under [Production setup](#production-setup) applies to it too.
+2. Check it with `verifyOutboxSchema(db, { fairness: true })`.
+3. Deploy with `fairness` set. To roll back, remove the option.
+
+While the index is missing or unusable, jobs run as they would without `fairness`, and each invocation emits `fairness_fallback`.
+
+**What it costs.** Each nudge makes a second claim, so expect more database round trips per job. In a local load test with 2 ms jobs, throughput fell by about a third. Longer jobs lose less. The index also slowed bulk inserts by about 29%. Turns count towards `nudgeBudget.maxJobs`, so keep that at 2 or more. More `nudge_miss` events are normal: a job served early leaves its own nudge with nothing to run.
+
 ## Testing
 
 `./testing` runs the real outbox against an in-memory database. This example uses the [typed dependencies](#typed-dependencies) version of `welcomeEmail`, which calls `ctx.deps.mailer`.
@@ -944,7 +982,9 @@ if (drift.length > 0) {
 
 For `job_created_idx`, also check status-filtered lists after a burst of pending work. PostgreSQL can choose the new index and filter many recent rows before finding the requested status. The statements use `IF NOT EXISTS`. PostgreSQL skips matching names without checking their definitions or validity. Check existing indexes separately because `verifyOutboxSchema` only checks required indexes.
 
-The supplied statements block writes during each index build. On a busy table, use `CREATE INDEX CONCURRENTLY IF NOT EXISTS` in a custom migration and run each statement outside a transaction.
+The supplied statements block writes during each index build. On a busy table, build with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` instead. It can't run in a transaction, so not through `drizzle-kit migrate`. Run it by hand first, and a migration holding the supplied statement then skips the existing name. If the build is interrupted, the index stays invalid and later runs skip it too. Rebuild it with `REINDEX INDEX CONCURRENTLY outbox.<name>`.
+
+**Don't run `drizzle-kit push` with an optional index.** The Drizzle schema omits these indexes, so `push` drops them without asking. `generate` with `migrate` leaves them alone. Add the statements to a migration made with `drizzle-kit generate --custom`.
 
 **Time limits.** All phases, including connection checkout and queue sends, share `invocationBudgetMs` (default 840 s). A job whose claim arrives too late to run safely closes as `claim_late` and retries in 5 s without spending an attempt or a crash.
 
@@ -1108,6 +1148,7 @@ export const outboxFor = (env: Env) =>
 | `jobs`, `connect`    | Required. Registered jobs and a connection factory.                                                                                                                                                          |
 | `deps`               | Passed to handlers as `ctx.deps`. Required, and type-checked, once any job declares deps.                                                                                                                    |
 | `queue`              | One Queue, or one per lane. Without it, jobs run on the cron sweep only.                                                                                                                                     |
+| `fairness`           | `{ lanes }`: tenants take turns on these lanes. Needs an index. See [Tenant fairness](#tenant-fairness).                                                                                                     |
 | `lanes`              | Connections per invocation. Default 1.                                                                                                                                                                       |
 | `version`            | e.g. `env.CF_VERSION_METADATA`. Gates newer jobs from older deploys during a rollout.                                                                                                                        |
 | `events`             | Structured event sink. Dispatch ignores throws and observes rejected promises without waiting. Handle delivery and retries for your own telemetry.                                                           |
@@ -1146,7 +1187,7 @@ Optionally implement `isBroken()`, true once the session is known dead (e.g. its
 | `./cloudflare` | `createQueueHandler`, `createScheduledHandler` (with `schedules`), `createDlqHandler`, `defineSchedule` |
 | `./pg`         | `createPgConnector` (Hyperdrive), `createPgPoolConnector`                                               |
 | `./drizzle`    | Drizzle tables, `verifyOutboxSchema`                                                                    |
-| `./sql`        | `OUTBOX_MIGRATIONS` and the optional `OUTBOX_PERFORMANCE_MIGRATION`                                     |
+| `./sql`        | `OUTBOX_MIGRATIONS` and the optional `OUTBOX_PERFORMANCE_MIGRATION` and `OUTBOX_FAIRNESS_MIGRATION`     |
 | `./inspect`    | Read-only operator queries, backlog evaluation                                                          |
 | `./testing`    | `createOutboxTestDatabase` (pglite), `createTestClock`, `runUntilIdle`                                  |
 

@@ -1,5 +1,5 @@
 import type { Outbox } from '../runtime/create-outbox';
-import type { Budget } from '../runtime/runtime';
+import type { Budget, FairRotation } from '../runtime/runtime';
 
 import { MAX_LEASE_MS } from '../core/define-job';
 import { RUNTIME } from '../runtime/create-outbox';
@@ -94,6 +94,9 @@ export function createQueueHandler<Env, Ctx = unknown>(
     );
   }
 
+  // Outlives the invocation, so the next one resumes the rotation.
+  const rotation: FairRotation = [];
+
   return async (batch: QueueBatch, env: Env, ctx: Ctx) => {
     const runtime = outboxFor(env, ctx)[RUNTIME];
 
@@ -140,11 +143,12 @@ export function createQueueHandler<Env, Ctx = unknown>(
             {
               deadlineAt,
               versionRedirect: body.versionRedirect ?? 0,
+              rotation,
             },
           );
         } else {
           const budget = within(drainBudget);
-          const report = await runtime.drain(budget, 'drain', { lane }, { deadlineAt });
+          const report = await runtime.drain(budget, 'drain', { lane }, { deadlineAt, rotation });
           // A drain that only hit errors must not chain itself forever.
           const progressed = report.claimed > report.errored;
           // Cut short by earlier messages: hand the rest to a fresh invocation.
