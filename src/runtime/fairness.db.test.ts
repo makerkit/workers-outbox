@@ -43,6 +43,7 @@ describe.each(testDrivers())('tenant fairness on $name', ({ create }) => {
 
   function setup(fairness?: { lanes: string[] }) {
     const ran: string[] = [];
+    const hooks = { onRun: () => {} };
     const define = (kind: string, lane?: string) =>
       defineJob({
         kind,
@@ -51,6 +52,7 @@ describe.each(testDrivers())('tenant fairness on $name', ({ create }) => {
         ...(lane ? { lane } : {}),
         handle: async (_, ctx) => {
           ran.push(`${lane ? `${lane}:` : ''}${ctx.tenantKey ?? '-'}`);
+          hooks.onRun();
 
           return ok();
         },
@@ -84,7 +86,18 @@ describe.each(testDrivers())('tenant fairness on $name', ({ create }) => {
       }
     };
 
-    return { ran, mail, bulk, make, enqueue, faults, clock, runtime: outbox[RUNTIME], ...recorded };
+    return {
+      ran,
+      hooks,
+      mail,
+      bulk,
+      make,
+      enqueue,
+      faults,
+      clock,
+      runtime: outbox[RUNTIME],
+      ...recorded,
+    };
   }
 
   const drainMessage = () => ({
@@ -186,18 +199,150 @@ describe.each(testDrivers())('tenant fairness on $name', ({ create }) => {
     ]);
   });
 
-  it('leaves a targeted nudge on the job it names', async () => {
-    const t = setup({ lanes: ['default'] });
-    await t.enqueue('a', 1);
-    const named = await t.make().enqueue(driver.db, t.mail, {
-      payload: null,
-      dedupeKey: 'named',
-      tenantKey: 'b',
+  describe('nudges', () => {
+    const NUDGE = { maxJobs: 100, deadlineMs: 840_000 };
+    const nudge = (ids: string[]) => ({
+      queue: 'outbox',
+      messages: [
+        {
+          body: { v: 1, type: 'nudge', ids },
+          attempts: 1,
+          ack: () => undefined,
+          retry: () => {
+            throw new Error('unexpected retry');
+          },
+        },
+      ],
     });
-    if (named.status !== 'created') throw new Error('expected a new job');
-    await t.runtime.processNudge([named.id], BUDGET, { lane: 'default' });
+    /** In the order they were enqueued, which is roughly how Cloudflare delivers their nudges. */
+    const jobs = async () => {
+      const rows = await driver.db.execute(
+        sql`SELECT id, status FROM "outbox"."job" ORDER BY created_at, dedupe_key`,
+      );
 
-    expect(t.ran).toEqual(['b']);
+      return (rows as unknown as { rows: { id: string; status: string }[] }).rows;
+    };
+
+    it('runs the job it names, then one of the next waiting tenant', async () => {
+      const t = setup({ lanes: ['default'] });
+      await t.enqueue('noisy', 3);
+      await t.enqueue('small');
+      const [first] = await jobs();
+      const report = await t.runtime.processNudge([first!.id], NUDGE, { lane: 'default' });
+
+      expect(t.ran).toEqual(['noisy', 'small']);
+      expect(report).toMatchObject({ claimed: 2, succeeded: 2, errored: 0 });
+    });
+
+    it('serves small tenants at once behind two noisy backlogs, and runs every job once', async () => {
+      const t = setup({ lanes: ['default'] });
+      const consume = createQueueHandler(t.make);
+      for (let i = 0; i < 30; i++) {
+        await t.enqueue('noisy-1');
+        await t.enqueue('noisy-2');
+      }
+      for (const tenant of ['s1', 's2', 's3', 's4']) await t.enqueue(tenant);
+      for (const { id } of await jobs()) await consume(nudge([id]), {}, {});
+
+      // Six tenants, and every second job goes to the rotation.
+      expect(t.ran.slice(0, 12)).toEqual(expect.arrayContaining(['s1', 's2', 's3', 's4']));
+      expect(t.ran).toHaveLength(64);
+      expect((await jobs()).every((job) => job.status === 'succeeded')).toBe(true);
+    });
+
+    // Spending the nudge on the backlog instead would leave the new job to the cron sweep.
+    it('never delays the job it names behind due jobs that had no nudge', async () => {
+      const t = setup({ lanes: ['default'] });
+      await t.enqueue('scheduled', 20);
+      await t.enqueue('small');
+      const named = (await jobs()).at(-1)!;
+      await t.runtime.processNudge([named.id], NUDGE, { lane: 'default' });
+
+      expect(t.ran).toEqual(['small', 'scheduled']);
+    });
+
+    it('still gives a turn when the job it names already ran', async () => {
+      const t = setup({ lanes: ['default'] });
+      await t.enqueue('a');
+      await t.enqueue('b');
+      const [first] = await jobs();
+      await t.runtime.processNudge([first!.id], { ...NUDGE, maxJobs: 1 }, { lane: 'default' });
+      expect(t.ran).toEqual(['a']);
+      await t.runtime.processNudge([first!.id], NUDGE, { lane: 'default' });
+      expect(t.ran).toEqual(['a', 'b']);
+    });
+
+    it('counts turns towards the job limit, and hands the rest of its IDs on', async () => {
+      const t = setup({ lanes: ['default'] });
+      await t.enqueue('a', 4);
+      await t.enqueue('b', 4);
+      const ids = (await jobs()).slice(0, 4).map(({ id }) => id);
+      const report = await t.runtime.processNudge(
+        ids,
+        { ...NUDGE, maxJobs: 3 },
+        { lane: 'default' },
+      );
+
+      expect(report.claimed).toBe(3);
+      expect(t.of('nudge_sent')).toEqual([
+        expect.objectContaining({ ids: ids.slice(2), delaySeconds: 5 }),
+      ]);
+    });
+
+    it('changes nothing on lanes that did not opt in', async () => {
+      const t = setup({ lanes: ['bulk'] });
+      await t.enqueue('a');
+      await t.enqueue('b');
+      const [first] = await jobs();
+      await t.runtime.processNudge([first!.id], NUDGE, { lane: 'default' });
+
+      expect(t.ran).toEqual(['a']);
+      expect(t.faults.statements.filter((s) => FAIR.test(s) || START.test(s))).toEqual([]);
+    });
+
+    it('acts as before without the index, and says so', async () => {
+      await driver.db.execute(sql`DROP INDEX "outbox"."job_fair_due_idx"`);
+      const t = setup({ lanes: ['default'] });
+      await t.enqueue('a', 2);
+      await t.enqueue('b');
+      const ids = (await jobs()).slice(0, 2).map(({ id }) => id);
+      await t.runtime.processNudge(ids, NUDGE, { lane: 'default' });
+
+      expect(t.ran).toEqual(['a', 'a']);
+      expect(t.of('fairness_fallback')).toEqual([
+        { type: 'fairness_fallback', reason: 'index_unusable' },
+      ]);
+    });
+
+    it('does not redeliver a finished nudge because its turn failed', async () => {
+      const t = setup({ lanes: ['default'] });
+      const consume = createQueueHandler(t.make);
+      await t.enqueue('a');
+      await t.enqueue('b');
+      const [first] = await jobs();
+      t.faults.failNext(FAIR, () => new Error('claim failed'));
+      await consume(nudge([first!.id]), {}, {});
+
+      expect(t.ran).toEqual(['a']);
+      expect(t.of('infra_error')).toHaveLength(1);
+    });
+
+    it('skips the turn when no job fits the time left', async () => {
+      const t = setup({ lanes: ['default'] });
+      await t.enqueue('a');
+      await t.enqueue('b');
+      const [first] = await jobs();
+      t.hooks.onRun = () => t.clock.advance(30_000);
+      await t.runtime.processNudge(
+        [first!.id],
+        { ...NUDGE, deadlineMs: 40_000 },
+        { lane: 'default' },
+      );
+
+      expect(t.ran).toEqual(['a']);
+      expect(t.faults.statements.filter((s) => FAIR.test(s) || START.test(s))).toEqual([]);
+      expect(t.of('infra_error')).toEqual([]);
+    });
   });
 
   it('rejects a lane no job uses', () => {

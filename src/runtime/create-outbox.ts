@@ -60,14 +60,14 @@ export interface OutboxBaseOptions<J extends readonly AnyJob[]> {
   /** One queue or one per lane; a lane without a queue is driven by cron only. */
   queue?: QueueSender | Readonly<Record<string, QueueSender>>;
   /**
-   * Preview. On these lanes a drain or cron sweep serves the next waiting tenant instead of the
-   * oldest job, so one tenant's backlog can't hold back the rest. Untenanted jobs take turns as one
-   * tenant. A targeted nudge, which starts most jobs on a lane with a queue, still runs the job it
-   * names. Shares turns, not worker time, and never interrupts a job.
+   * Tenants take turns on these lanes, so one tenant's backlog can't hold back the rest. A nudge runs
+   * the job it names, then one job of the next waiting tenant. Drains and cron sweeps give every job
+   * to the next waiting tenant. Untenanted jobs take turns as one tenant. Shares turns, not worker
+   * time, and never interrupts a job.
    *
    * Run `OUTBOX_FAIRNESS_MIGRATION` first, and check it with
-   * `verifyOutboxSchema(db, { fairness: true })`. Until its index is usable, claims stay
-   * oldest-first and emit `fairness_fallback`.
+   * `verifyOutboxSchema(db, { fairness: true })`. Until its index is usable, jobs run as they would
+   * without this option, and `fairness_fallback` is emitted.
    */
   fairness?: { lanes: readonly string[] };
   /** Record delivery results. Reuses an active handler or handoff connection when available. */

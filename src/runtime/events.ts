@@ -72,9 +72,10 @@ export type OutboxEvent =
     }
   | {
       /**
-       * This claim took the oldest due job instead of the next tenant's. `index_unusable`: run
-       * `OUTBOX_FAIRNESS_MIGRATION` (once per connection and drain). `locked`: other workers held
-       * each tenant's jobs. `walk_limit`: too many tenants in a row had nothing due.
+       * No turn for the next tenant: a drain or sweep took the oldest due job instead, and a nudge ran
+       * only the job it names. `index_unusable`: run `OUTBOX_FAIRNESS_MIGRATION` (at most once per
+       * connection and message or sweep). `locked`: other workers held each tenant's jobs.
+       * `walk_limit`: too many tenants in a row had nothing due.
        */
       type: 'fairness_fallback';
       reason: 'index_unusable' | 'locked' | 'walk_limit';

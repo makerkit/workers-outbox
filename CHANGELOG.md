@@ -7,11 +7,15 @@
 - **`tenantKey` is limited to 512 characters**, like `dedupeKey`. A longer one throws at enqueue. Very long keys could already fail to insert, because PostgreSQL limits the size of an index entry.
 - Don't run `drizzle-kit push` if you use an optional index: it drops them without asking. See "Optional performance migration" in the README.
 
-### Preview: tenant fairness
+### Tenant fairness
 
-- `createOutbox({ fairness: { lanes: ['default'] } })` makes drain messages and cron sweeps on those lanes serve the next waiting tenant instead of the oldest job. Off by default. Without it, claims run the same SQL as before.
-- Targeted nudges still run the job they name. On a lane with a queue they start most jobs, so one tenant can still get ahead there.
-- It needs one index, `OUTBOX_FAIRNESS_MIGRATION` (`0003_tenant_fairness`) from `./sql`. It is not in `OUTBOX_MIGRATIONS` and doesn't need `0002_performance_indexes`. Check it with `verifyOutboxSchema(db, { fairness: true })`, which also reports an index with that name and another definition. Until the index is usable, claims stay oldest-first and emit `fairness_fallback`.
+- `createOutbox({ fairness: { lanes: ['default'] } })` makes tenants take turns on those lanes, so one tenant's backlog no longer holds back the rest. A nudge runs the job it names, then one job of the next waiting tenant. Drain messages and cron sweeps give every job to the next waiting tenant. Off by default. Without it, claims run the same SQL as before.
+- It needs one index, `OUTBOX_FAIRNESS_MIGRATION` (`0003_tenant_fairness`) from `./sql`. It is not in `OUTBOX_MIGRATIONS` and doesn't need `0002_performance_indexes`. Check it with `verifyOutboxSchema(db, { fairness: true })`, which also reports an index with that name and another definition. Until the index is usable, jobs run as they would without the option, and `fairness_fallback` is emitted.
+- Expect more round trips per job and slower inserts. See "Tenant fairness" in the README.
+
+### Fixes
+
+- A bounded wait could end slightly early, so an operator action that had used up its time could still send a nudge.
 
 ## 0.0.6 — 2026-12-14
 

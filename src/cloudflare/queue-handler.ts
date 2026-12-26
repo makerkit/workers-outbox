@@ -143,6 +143,7 @@ export function createQueueHandler<Env, Ctx = unknown>(
             {
               deadlineAt,
               versionRedirect: body.versionRedirect ?? 0,
+              rotation,
             },
           );
         } else {

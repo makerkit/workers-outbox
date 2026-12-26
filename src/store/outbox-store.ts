@@ -289,7 +289,7 @@ export async function claimFair(
     cursor: string | null;
     /** Tenants to look at before giving up with `advanced`. */
     maxTenants: number;
-    trigger: Exclude<AttemptTrigger, 'nudge'>;
+    trigger: AttemptTrigger;
     leaseToken: string;
     now: Date | null;
     version?: VersionGate;
