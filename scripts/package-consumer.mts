@@ -4,7 +4,10 @@ import type { OutboxAttemptRow, OutboxJobRow } from '@makerkit/workers-outbox/dr
 
 import { createOutbox, defineJobFor, ok } from '@makerkit/workers-outbox';
 import { outboxAttempt, outboxJob, verifyOutboxSchema } from '@makerkit/workers-outbox/drizzle';
-import { OUTBOX_PERFORMANCE_MIGRATION } from '@makerkit/workers-outbox/sql';
+import {
+  OUTBOX_FAIRNESS_MIGRATION,
+  OUTBOX_PERFORMANCE_MIGRATION,
+} from '@makerkit/workers-outbox/sql';
 import { createOutboxTestDatabase, runUntilIdle } from '@makerkit/workers-outbox/testing';
 import { eq } from 'drizzle-orm';
 import assert from 'node:assert/strict';
@@ -68,6 +71,11 @@ try {
     await client.exec(statement);
   }
   assert.deepEqual(await verifyOutboxSchema(db), []);
+  assert.equal((await verifyOutboxSchema(db, { fairness: true })).length, 1);
+  for (const statement of OUTBOX_FAIRNESS_MIGRATION.statements) {
+    await client.exec(statement);
+  }
+  assert.deepEqual(await verifyOutboxSchema(db, { fairness: true }), []);
   await outbox.transaction(db, (_, enqueue) =>
     enqueue(job, { payload: 'hello', dedupeKey: 'one' }),
   );
