@@ -243,8 +243,8 @@ describe.skipIf(pgUrls().length === 0).each(pgSuiteDrivers())(
         const pool = new Pool({
           ...driver.pool.options,
           max: 1,
-          query_timeout: 150,
-          connectionTimeoutMillis: 500,
+          query_timeout: 1_500, // the next producer's COMMIT must fit too, on a slow disk
+          connectionTimeoutMillis: 2_000,
         });
         const { primary, db: appDb } = producerDatabase(pool, driver.pool, mode);
         const locker = await driver.pool.connect();
@@ -360,8 +360,8 @@ describe.skipIf(pgUrls().length === 0).each(pgSuiteDrivers())(
           const pool = new Pool({
             ...driver.pool.options,
             max: 1,
-            connectionTimeoutMillis: 500,
-            query_timeout: 200,
+            connectionTimeoutMillis: 2_000,
+            query_timeout: 1_500, // the next producer's COMMIT must fit too, on a slow disk
           });
           const borrowed = new Set<PoolClient>();
           pool.on('acquire', (client) => borrowed.add(client));

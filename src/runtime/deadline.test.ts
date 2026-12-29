@@ -26,3 +26,10 @@ it('ends at once without a budget, and still ends when the clock jumps back or s
   vi.spyOn(Date, 'now').mockReturnValue(start);
   expect(await settledWithin(new Promise(() => {}), 5)).toEqual({ done: false });
 });
+
+it('takes work that is already settled, even with no time left', async () => {
+  expect(await settledWithin(Promise.resolve('closed'), 0)).toEqual({
+    done: true,
+    value: 'closed',
+  });
+});

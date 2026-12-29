@@ -1,5 +1,5 @@
 import type { Outbox } from '../runtime/create-outbox';
-import type { Budget } from '../runtime/runtime';
+import type { Budget, FairRotation } from '../runtime/runtime';
 
 import { MAX_LEASE_MS } from '../core/define-job';
 import { RUNTIME } from '../runtime/create-outbox';
@@ -103,6 +103,9 @@ export function createQueueHandler<Env, Ctx = unknown>(
     );
   }
 
+  // Outlives the invocation, so the next one resumes the rotation.
+  const rotation: FairRotation = [];
+
   return async (batch: QueueBatch, env: Env, ctx: Ctx) => {
     const runtime = outboxFor(env, ctx)[RUNTIME];
 
@@ -161,6 +164,7 @@ export function createQueueHandler<Env, Ctx = unknown>(
             {
               deadlineAt,
               versionRedirect: body.versionRedirect ?? 0,
+              rotation,
             },
           );
         } else if (successorSent) {
@@ -171,7 +175,7 @@ export function createQueueHandler<Env, Ctx = unknown>(
           const report = emptyReport();
 
           try {
-            await runtime.drain(budget, 'drain', { lane }, { deadlineAt, report });
+            await runtime.drain(budget, 'drain', { lane }, { deadlineAt, report, rotation });
           } catch (error) {
             // One connection failed while others worked. Carry on from what was done: retries of
             // this message are limited, and a pool short of one client would use them all up.
