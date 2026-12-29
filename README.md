@@ -394,7 +394,7 @@ const responsive = createOutbox({
 });
 ```
 
-`ctx` belongs to one invocation, so build this outbox per invocation too. `replay`, `replayMany` and `retryNow` notify in the background as well.
+`ctx` belongs to one invocation, so build this outbox per invocation too. `nudge`, `replay`, `replayMany` and `retryNow` notify in the background as well, so awaiting `nudge` no longer means its messages were sent.
 
 **Many jobs at once.** `transaction` also passes `enqueueMany`, which inserts about 500 jobs per statement instead of one. Results come back in request order. `outbox.enqueueMany(tx, job, requests)` does the same inside a transaction you own:
 
@@ -426,6 +426,8 @@ if (result.status === 'created') {
   ctx.waitUntil(outbox.nudge([{ id: result.id, kind: result.kind }])); // never throws
 }
 ```
+
+If you configured `waitUntil` on the outbox, `await outbox.nudge(…)` is enough: it doesn't wait for the queue.
 
 ## Completing atomically
 
@@ -1189,26 +1191,26 @@ export const outboxFor = (env: Env) =>
   });
 ```
 
-| Option               | Purpose                                                                                                                                                                                                      |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `jobs`, `connect`    | Required. Registered jobs and a connection factory.                                                                                                                                                          |
-| `deps`               | Passed to handlers as `ctx.deps`. Required, and type-checked, once any job declares deps.                                                                                                                    |
-| `queue`              | One Queue, or one per lane. Without it, jobs run on the cron sweep only.                                                                                                                                     |
-| `fairness`           | `{ lanes }`: tenants take turns on these lanes. Needs an index. See [Tenant fairness](#tenant-fairness).                                                                                                     |
-| `lanes`              | Connections per invocation. Default 1.                                                                                                                                                                       |
-| `version`            | e.g. `env.CF_VERSION_METADATA`. Gates newer jobs from older deploys during a rollout.                                                                                                                        |
-| `events`             | Structured event sink. Dispatch ignores throws and observes rejected promises without waiting. Handle delivery and retries for your own telemetry.                                                           |
-| `onTransition`       | Hook run inside the settle transaction. A throw rolls back and retries the job.                                                                                                                              |
-| `redactError`        | Scrub error messages before they are persisted.                                                                                                                                                              |
-| `warnAtStreak`       | Emit an event when the same error code repeats this many times.                                                                                                                                              |
-| `recordNudges`       | Record results on the row. Handoffs, forwards and version redirects always track cooldown. Handler continuations reuse `ctx.db`. Other producers need a free connection after commit.                        |
-| `waitUntil`          | e.g. `(p) => ctx.waitUntil(p)`. Queue notifications after a commit run in the background instead of delaying the caller by up to 10 s.                                                                       |
-| `operationTimeoutMs` | Acquisition, SQL and cleanup budget per operator call. Default 60 s. Timed-out SQL rejects. A stalled close discards the session and preserves completed work. Also caps producer notifications.             |
-| `maxPayloadBytes`    | Largest payload accepted, as JSON bytes. Default 256 KiB; larger ones return `invalid_payload`.                                                                                                              |
-| `maxMetadataBytes`   | Largest metadata accepted, as JSON bytes. Minimum 2 bytes for an empty object. Default 256 KiB; non-JSON or larger values return `invalid_payload`. Metadata is durable and read with claims and inspection. |
-| `strictEnqueue`      | `true`: enqueues throw `EnqueueRefusedError` instead of returning `invalid_payload` / `dedupe_conflict`, and `createOutbox` returns a `StrictOutbox`. Default `false`.                                       |
-| `generateId`         | Job id generator. Default `uuidv7()`. Must return a UUID; prefer time-ordered ids for index locality.                                                                                                        |
-| `clock`              | For tests: see [Testing](#testing).                                                                                                                                                                          |
+| Option               | Purpose                                                                                                                                                                                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `jobs`, `connect`    | Required. Registered jobs and a connection factory.                                                                                                                                                                                         |
+| `deps`               | Passed to handlers as `ctx.deps`. Required, and type-checked, once any job declares deps.                                                                                                                                                   |
+| `queue`              | One Queue, or one per lane. Without it, jobs run on the cron sweep only.                                                                                                                                                                    |
+| `fairness`           | `{ lanes }`: tenants take turns on these lanes. Needs an index. See [Tenant fairness](#tenant-fairness).                                                                                                                                    |
+| `lanes`              | Connections per invocation. Default 1.                                                                                                                                                                                                      |
+| `version`            | e.g. `env.CF_VERSION_METADATA`. Gates newer jobs from older deploys during a rollout.                                                                                                                                                       |
+| `events`             | Structured event sink. Dispatch ignores throws and observes rejected promises without waiting. Handle delivery and retries for your own telemetry.                                                                                          |
+| `onTransition`       | Hook run inside the settle transaction. A throw rolls back and retries the job.                                                                                                                                                             |
+| `redactError`        | Scrub error messages before they are persisted.                                                                                                                                                                                             |
+| `warnAtStreak`       | Emit an event when the same error code repeats this many times.                                                                                                                                                                             |
+| `recordNudges`       | Record results on the row. Handoffs, forwards and version redirects always track cooldown. Handler continuations reuse `ctx.db`. Other producers need a free connection after commit, until the `waitUntil` promise settles if you set one. |
+| `waitUntil`          | e.g. `(p) => ctx.waitUntil(p)`. Queue notifications after a commit run in the background instead of delaying the caller by up to 10 s.                                                                                                      |
+| `operationTimeoutMs` | Acquisition, SQL and cleanup budget per operator call. Default 60 s. Timed-out SQL rejects. A stalled close discards the session and preserves completed work. Also caps producer notifications.                                            |
+| `maxPayloadBytes`    | Largest payload accepted, as JSON bytes. Default 256 KiB; larger ones return `invalid_payload`.                                                                                                                                             |
+| `maxMetadataBytes`   | Largest metadata accepted, as JSON bytes. Minimum 2 bytes for an empty object. Default 256 KiB; non-JSON or larger values return `invalid_payload`. Metadata is durable and read with claims and inspection.                                |
+| `strictEnqueue`      | `true`: enqueues throw `EnqueueRefusedError` instead of returning `invalid_payload` / `dedupe_conflict`, and `createOutbox` returns a `StrictOutbox`. Default `false`.                                                                      |
+| `generateId`         | Job id generator. Default `uuidv7()`. Must return a UUID; prefer time-ordered ids for index locality.                                                                                                                                       |
+| `clock`              | For tests: see [Testing](#testing).                                                                                                                                                                                                         |
 
 ### Connections
 

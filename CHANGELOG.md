@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.8 — 2026-12-29
+
+### Upgrade notes
+
+- **No database migration is required.**
+- With `waitUntil` configured, `await outbox.nudge(…)` now resolves before the messages are sent. To know when they are, await the promise your `waitUntil` receives, for example in tests. Without `waitUntil`, nothing changes.
+- With `recordNudges` too, a direct nudge records its result in the background. Keep the pool behind `connect` open until that promise settles, or the result isn't recorded (the message is still sent).
+
+### Fixes
+
+- `outbox.nudge` uses the configured `waitUntil`, as `transaction`, `replay`, `replayMany` and `retryNow` already did. It used to hold up the caller for up to 10 seconds when the queue was slow. Wrapping it in your own `ctx.waitUntil` still works.
+
 ## 0.0.7 — 2026-12-29
 
 ### Upgrade notes

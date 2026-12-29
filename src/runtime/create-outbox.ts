@@ -88,8 +88,8 @@ export interface OutboxBaseOptions<J extends readonly AnyJob[]> {
   operationTimeoutMs?: number;
   /**
    * Usually `(promise) => ctx.waitUntil(promise)`. Queue notifications after a commit
-   * (`transaction`, `replay`, `replayMany`, `retryNow`) then run in the background instead of
-   * delaying the caller by up to 10 seconds. Belongs to one invocation, so build the outbox per
+   * (`transaction`, `nudge`, `replay`, `replayMany`, `retryNow`) then run in the background instead
+   * of delaying the caller by up to 10 seconds. Belongs to one invocation, so build the outbox per
    * invocation. A `transaction` on a handler's `ctx.db` still waits: it borrows that session.
    */
   waitUntil?: (promise: Promise<unknown>) => void;
@@ -635,7 +635,9 @@ export function createOutbox<const J extends readonly AnyJob[]>(
     /** Call after commit; bare ids go to the default lane. Never throws. */
     nudge: (jobs: readonly (string | { id: string; kind: string })[]) => {
       const deadlineAt = clock.nowMs() + notificationBudgetMs;
-      return runtime.nudge(jobs, 0, { deadlineAt, remaining: remainingBudget(clock, deadlineAt) });
+      return notifyInBackground(
+        runtime.nudge(jobs, 0, { deadlineAt, remaining: remainingBudget(clock, deadlineAt) }),
+      );
     },
 
     cancel: async (
@@ -828,7 +830,10 @@ export interface Outbox<
       enqueueMany: ScopedEnqueueMany<J, R>,
     ) => Promise<Result>,
   ): Promise<Result>;
-  /** Call after commit; bare ids go to the default lane. Never throws. */
+  /**
+   * Call after commit; bare ids go to the default lane. Never throws. With `waitUntil` configured,
+   * it resolves before the messages are sent.
+   */
   nudge(jobs: readonly (string | { id: string; kind: string })[]): Promise<void>;
   cancel(
     ref: { id: string } | { dedupeKey: string; tenantKey: string | null },

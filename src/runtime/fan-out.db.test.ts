@@ -356,6 +356,23 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
       expect(events.of('nudge_sent')).toHaveLength(1);
     });
 
+    it('leaves a direct nudge to waitUntil too', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const background: Promise<unknown>[] = [];
+      const { outbox, events } = setup({
+        queue: { send: () => gate },
+        waitUntil: (promise) => void background.push(promise),
+      });
+      // Resolves while the send is still pending: waiting for it would use up the 10 s budget.
+      await outbox.nudge(ids(1));
+      expect(events.of('nudge_sent')).toEqual([]);
+      release();
+      expect(background).toHaveLength(1);
+      await background[0];
+      expect(events.of('nudge_sent')).toHaveLength(1);
+    });
+
     it('waits itself when the invocation has already ended', async () => {
       const { queue, sent } = recordingQueue();
       const { outbox } = setup({
@@ -368,6 +385,8 @@ describe.each(testDrivers())('fan-out on $name', ({ create }) => {
         enqueue(mail, { payload: null, dedupeKey: 'w' }),
       );
       expect(sent).toHaveLength(1);
+      await outbox.nudge(ids(1));
+      expect(sent).toHaveLength(2);
     });
   });
 
