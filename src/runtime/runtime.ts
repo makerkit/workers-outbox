@@ -21,6 +21,7 @@ import {
   claimFair,
   countBacklog,
   deleteFinishedJobs,
+  hasActiveDrain,
   hasDueJobs,
   isLeaseHeld,
   listDueJobIds,
@@ -49,13 +50,21 @@ import {
   sqlstateOf,
 } from './db-errors';
 import { DeadlineExceededError, remainingBudget, unwrap, untilDeadline } from './deadline';
-import { classifySafely, executeHandler, type HandlerSession } from './execute-handler';
+import {
+  classifySafely,
+  executeHandler,
+  HandlerNotStartedError,
+  type ExecutionResult,
+  type HandlerSession,
+} from './execute-handler';
 import { sanitizeErrorMessage, type MessageRedactor } from './sanitize-message';
 import { serializeError } from './serialize-error';
 import {
   isNudgeId,
   readNudgeIds,
+  MAX_IDS_PER_BATCH,
   MAX_IDS_PER_NUDGE,
+  MAX_MESSAGES_PER_BATCH,
   MAX_QUEUE_DELAY_SECONDS,
   type Clock,
   type LaneConnection,
@@ -255,12 +264,25 @@ interface NudgeVia {
   remaining?: () => number;
   /** A continuation's revocable handle, still owned by the timed handler. */
   handler?: HandlerSession;
-  /** Deferred producer nudges must account for time spent on earlier sends. */
-  wakeAt?: number;
   /** Keep the handoff cooldown current even with recordNudges off, only for this route's kinds. */
   recordKinds?: readonly string[];
   /** Count only redirects to another deployment, independent of delivery attempts. */
   versionRedirect?: number;
+}
+
+/** Jobs that wake together. */
+export interface NudgeGroup {
+  jobs: readonly { id: string; kind?: string }[];
+  delaySeconds: number;
+  /** The delay's absolute end: earlier sends may consume part of it. */
+  wakeAt?: number;
+}
+
+/** One queue message to be. */
+interface Envelope {
+  ids: string[];
+  delaySeconds: number;
+  wakeAt?: number | undefined;
 }
 
 // Never settle past the lease: recovery may take the job over from then on.
@@ -303,6 +325,9 @@ const MAX_FAIR_LOCKED = 2;
 // One platform invocation window: a handed-off nudge has run, or been re-sent, by then. Within
 // it the cron does not hand the same job off again, so a backlog cannot pile up duplicates.
 export const HANDOFF_COOLDOWN_MS = 15 * 60_000;
+
+// Longer than one drain message waits for the next: Cloudflare holds a batch for at most 60 s.
+export const DRAIN_ACTIVE_MS = 90_000;
 
 export function createRuntime(config: RuntimeConfig) {
   const { registry, emit, clock } = config;
@@ -546,21 +571,45 @@ export function createRuntime(config: RuntimeConfig) {
       return;
     }
 
-    const handlerDb = lane.db;
-    const execution = await executeHandler({
-      job,
-      claimed,
-      db: handlerDb,
-      discardDb: () => {
-        if (lane.usable && lane.db === handlerDb) void lane.discard();
-      },
-      replaceDb: async () => {
-        await lane.replace(Math.min(leaseEndsAtMs, deadlineAt));
-        return lane.db;
-      },
-      deps: config.deps,
-      clock,
-    });
+    let handlerDb = lane.db;
+    let execution: ExecutionResult;
+    try {
+      execution = await executeHandler({
+        job,
+        claimed,
+        db: handlerDb,
+        discardDb: () => {
+          if (lane.usable && lane.db === handlerDb) void lane.discard();
+        },
+        replaceDb: async (toHandler) => {
+          await lane.replace(Math.min(leaseEndsAtMs, deadlineAt));
+          if (toHandler) handlerDb = lane.db;
+          return lane.db;
+        },
+        deps: config.deps,
+        clock,
+      });
+    } catch (error) {
+      if (!(error instanceof HandlerNotStartedError)) throw error;
+
+      // No application code ran. Give the job back uncharged, rather than let its lease run out
+      // and count as a crash. Settlement reconnects, and retries, on its own budget.
+      recordError(report, error.original);
+      emit({ type: 'infra_error', operation: 'run_job', ...dbFault(error.original) });
+      await settle(
+        lane,
+        job,
+        claimed,
+        { type: 'claim_late' },
+        report,
+        { thrown: false, recovered: false, trigger },
+        startSettlement(leaseEndsAtMs, deadlineAt),
+        // A reconnect may still be in flight: it must not hand its session to this settlement.
+        true,
+      );
+
+      return;
+    }
 
     if ('thrown' in execution) {
       emit({
@@ -1037,69 +1086,112 @@ export function createRuntime(config: RuntimeConfig) {
   }
 
   // Best effort: the cron sweep is the backstop, so a failure is an event, never a throw.
-  async function nudgeJobs(
-    jobs: readonly { id: string; kind?: string }[],
-    delaySeconds = 0,
-    via: NudgeVia = {},
-  ) {
-    const byLane = new Map<string, string[]>();
+  const nudgeJobs = (jobs: NudgeGroup['jobs'], delaySeconds = 0, via: NudgeVia = {}) =>
+    nudgeGroups([{ jobs, delaySeconds }], via);
+
+  async function nudgeGroups(groups: readonly NudgeGroup[], via: NudgeVia = {}) {
+    const byLane = new Map<string, Envelope[]>();
 
     let invalidCount = 0;
-    for (const job of jobs) {
-      if (!isNudgeId(job.id)) {
-        invalidCount++;
-        continue;
+    for (const { jobs, delaySeconds, wakeAt } of groups) {
+      const laneIds = new Map<string, string[]>();
+      for (const job of jobs) {
+        if (!isNudgeId(job.id)) {
+          invalidCount++;
+          continue;
+        }
+        const lane = job.kind === undefined ? 'default' : (registry.laneOf(job.kind) ?? 'default');
+        const ids = laneIds.get(lane) ?? [];
+        ids.push(job.id);
+        laneIds.set(lane, ids);
       }
-      const lane = job.kind === undefined ? 'default' : (registry.laneOf(job.kind) ?? 'default');
-      const ids = byLane.get(lane) ?? [];
-      ids.push(job.id);
-      byLane.set(lane, ids);
+      for (const [lane, ids] of laneIds) {
+        const envelopes = byLane.get(lane) ?? [];
+        envelopes.push(...envelopesOf(ids, delaySeconds, wakeAt));
+        byLane.set(lane, envelopes);
+      }
     }
 
     if (invalidCount > 0) emit({ type: 'nudge_invalid_ids', count: invalidCount });
 
-    for (const [lane, ids] of byLane) {
+    for (const [lane, envelopes] of byLane) {
       if (via.remaining?.() === 0) break;
-      await nudgeLane(lane, ids, delaySeconds, via);
+      await sendNudges(lane, envelopes, via);
     }
   }
 
-  async function nudgeLane(
+  function envelopesOf(ids: readonly string[], delaySeconds: number, wakeAt?: number) {
+    // A non-finite delay sends now rather than dropping the nudge (an early nudge is a harmless miss).
+    const delay = Number.isFinite(delaySeconds)
+      ? Math.min(MAX_QUEUE_DELAY_SECONDS, Math.max(0, Math.ceil(delaySeconds)))
+      : 0;
+    const envelopes: Envelope[] = [];
+
+    for (let i = 0; i < ids.length; i += MAX_IDS_PER_NUDGE) {
+      envelopes.push({ ids: ids.slice(i, i + MAX_IDS_PER_NUDGE), delaySeconds: delay, wakeAt });
+    }
+
+    return envelopes;
+  }
+
+  const nudgeLane = (
     lane: string,
     ids: readonly string[],
     delaySeconds: number,
     via: NudgeVia = {},
-  ) {
-    if (ids.length === 0) {
+  ) => sendNudges(lane, envelopesOf(ids, delaySeconds), via);
+
+  /** As many envelopes as one queue call may carry. */
+  function takeBatch(envelopes: readonly Envelope[], start: number, batched: boolean) {
+    if (!batched) return envelopes.slice(start, start + 1);
+
+    let end = start;
+    let ids = 0;
+    while (end < envelopes.length && end - start < MAX_MESSAGES_PER_BATCH) {
+      ids += envelopes[end]!.ids.length;
+      if (end > start && ids > MAX_IDS_PER_BATCH) break;
+      end++;
+    }
+
+    return envelopes.slice(start, end);
+  }
+
+  async function sendNudges(lane: string, envelopes: readonly Envelope[], via: NudgeVia = {}) {
+    if (envelopes.length === 0) {
       return;
     }
 
-    // A non-finite delay sends now rather than dropping the nudge (an early nudge is a harmless miss).
-    const requestedDelay = Number.isFinite(delaySeconds)
-      ? Math.min(MAX_QUEUE_DELAY_SECONDS, Math.max(0, Math.ceil(delaySeconds)))
-      : 0;
     const queue = queueFor(lane);
 
     if (!queue) {
-      emit({ type: 'nudge_skipped', ids: [...ids], lane, reason: 'no_queue' });
+      const ids = envelopes.flatMap((envelope) => envelope.ids);
+      emit({ type: 'nudge_skipped', ids, lane, reason: 'no_queue' });
       await stampNudges(ids, `no_queue: lane ${lane} has no queue`, via);
 
       return;
     }
 
-    for (let i = 0; i < ids.length; i += MAX_IDS_PER_NUDGE) {
+    const batched = typeof queue.sendBatch === 'function';
+
+    for (let i = 0; i < envelopes.length;) {
       if (via.remaining?.() === 0) break;
-      const chunk = ids.slice(i, i + MAX_IDS_PER_NUDGE);
-      const message: OutboxMessage = { v: 1, type: 'nudge', ids: chunk };
-      if (via.versionRedirect) message.versionRedirect = via.versionRedirect;
+      const batch = takeBatch(envelopes, i, batched);
+      i += batch.length;
+      const batchIds = batch.flatMap((envelope) => envelope.ids);
 
       try {
         // A queue send is not SQL: no database timeout bounds it, so the runtime does.
         const now = clock.nowMs();
-        const delay =
-          via.wakeAt === undefined
-            ? requestedDelay
-            : Math.min(requestedDelay, Math.max(0, Math.ceil((via.wakeAt - now) / 1000)));
+        const messages = batch.map(({ ids, delaySeconds, wakeAt }) => {
+          const body: Extract<OutboxMessage, { type: 'nudge' }> = { v: 1, type: 'nudge', ids };
+          if (via.versionRedirect) body.versionRedirect = via.versionRedirect;
+          const delay =
+            wakeAt === undefined
+              ? delaySeconds
+              : Math.min(delaySeconds, Math.max(0, Math.ceil((wakeAt - now) / 1000)));
+
+          return { body, ...(delay > 0 ? { delaySeconds: delay } : {}) };
+        });
         const sendDeadlineAt = Math.min(
           via.deadlineAt ?? Infinity,
           now + QUEUE_SEND_TIMEOUT_MS,
@@ -1112,7 +1204,12 @@ export function createRuntime(config: RuntimeConfig) {
 
         const sent = await untilDeadline(
           clock,
-          queue.send(message, delay > 0 ? { delaySeconds: delay } : undefined),
+          messages.length > 1
+            ? queue.sendBatch!(messages)
+            : queue.send(
+                messages[0]!.body,
+                messages[0]!.delaySeconds ? { delaySeconds: messages[0]!.delaySeconds } : undefined,
+              ),
           sendDeadlineAt,
         );
 
@@ -1124,12 +1221,16 @@ export function createRuntime(config: RuntimeConfig) {
           throw sent.error;
         }
 
-        emit({ type: 'nudge_sent', ids: chunk, lane, delaySeconds: delay });
-        await stampNudges(chunk, null, via);
+        for (const { body, delaySeconds = 0 } of messages) {
+          emit({ type: 'nudge_sent', ids: body.ids, lane, delaySeconds });
+        }
+        await stampNudges(batchIds, null, via);
       } catch (error) {
         const serialized = serializeError(error);
-        emit({ type: 'nudge_failed', ids: chunk, lane, error: serialized });
-        await stampNudges(chunk, serialized.message, via);
+        for (const { ids } of batch) {
+          emit({ type: 'nudge_failed', ids, lane, error: serialized });
+        }
+        await stampNudges(batchIds, serialized.message, via);
       }
     }
   }
@@ -1358,10 +1459,11 @@ export function createRuntime(config: RuntimeConfig) {
     budget: Budget,
     trigger: 'sweep' | 'drain',
     scope: Scope = {},
-    options: { deadlineAt?: number; rotation?: FairRotation } = {},
+    /** `report` keeps its counts even when a lane's failure rejects the drain. */
+    options: { deadlineAt?: number; report?: RunReport; rotation?: FairRotation } = {},
   ) {
     const rotation = options.rotation ?? [];
-    const report = emptyReport();
+    const report = options.report ?? emptyReport();
     const started = clock.nowMs();
     // The budget's own window, and never past the invocation's.
     const deadlineAt = Math.min(started + budget.deadlineMs, options.deadlineAt ?? Infinity);
@@ -1761,10 +1863,13 @@ export function createRuntime(config: RuntimeConfig) {
       terminalRetentionMs: number;
       batch: number;
       maxBatches: number;
+      /** Kinds this app no longer registers, but still owns. */
+      retiredKinds?: readonly string[];
     },
     options: { deadlineAt?: number } = {},
   ) {
     const deadlineAt = phaseDeadline(options);
+    const kinds = [...new Set([...registeredKinds, ...(retention.retiredKinds ?? [])])];
     let deleted = 0;
 
     await withLanes(
@@ -1775,7 +1880,7 @@ export function createRuntime(config: RuntimeConfig) {
             () =>
               deleteFinishedJobs(lane.db, {
                 ...retention,
-                kinds: registeredKinds,
+                kinds,
                 now: clock.dbNow(),
               }),
             deadlineAt,
@@ -1831,6 +1936,73 @@ export function createRuntime(config: RuntimeConfig) {
     );
   }
 
+  /**
+   * Starts drain messages from the cron for every lane with a backlog, unless they are already
+   * running: each one sends its own successor, so another start per tick would multiply them for as
+   * long as work remains. A message still waiting in its queue can't be seen; the consumer merges
+   * the chains that causes. `unannounced` counts only jobs with no recent handoff, whose nudge is
+   * probably still queued. Returns whether it started any.
+   */
+  async function startDrains(options: { deadlineAt?: number; unannounced?: boolean } = {}) {
+    const deadlineAt = phaseDeadline(options);
+    const waiting: string[] = [];
+    let failure: { error: unknown } | undefined;
+
+    const check = async (db: OutboxDb, lane: string) => {
+      const kinds = kindFilter(Number.POSITIVE_INFINITY, { lane });
+      const due = await hasDueJobs(db, {
+        ...gate,
+        kinds,
+        now: clock.dbNow(),
+        ...(options.unannounced ? { nudgeCooldownMs: HANDOFF_COOLDOWN_MS } : {}),
+      });
+      if (!due) return;
+
+      const active =
+        queueFor(lane) !== undefined &&
+        (await hasActiveDrain(db, {
+          kinds: kinds.map((k) => k.kind),
+          windowMs: DRAIN_ACTIVE_MS,
+          now: clock.dbNow(),
+        }));
+
+      if (active) {
+        emit({ type: 'continuation_skipped', lane, reason: 'already_draining' });
+      } else {
+        waiting.push(lane);
+      }
+    };
+
+    // The lanes share a connection, not each other's failures.
+    try {
+      await onOneLane('backlog check', deadlineAt, async (db) => {
+        for (const lane of registry.lanes()) {
+          try {
+            await check(db, lane);
+          } catch (error) {
+            // A dead session can't check the rest, and must be destroyed rather than closed.
+            if (isConnectionError(error)) throw error;
+            failure ??= { error };
+          }
+        }
+      });
+    } catch (error) {
+      failure ??= { error };
+    }
+
+    let started = false;
+    for (const lane of waiting) {
+      if (await continueDrain(lane, options)) started = true;
+    }
+
+    if (failure) {
+      if (!started) throw failure.error;
+      emit({ type: 'infra_error', operation: 'backlog_check', ...dbFault(failure.error) });
+    }
+
+    return started;
+  }
+
   async function continueDrain(lane = 'default', options: { deadlineAt?: number } = {}) {
     const queue = queueFor(lane);
 
@@ -1874,6 +2046,7 @@ export function createRuntime(config: RuntimeConfig) {
   return {
     emit,
     nudge,
+    nudgeGroups,
     processNudge,
     drain,
     handoff,
@@ -1882,7 +2055,9 @@ export function createRuntime(config: RuntimeConfig) {
     hasBacklog,
     monitorBacklog,
     continueDrain,
+    startDrains,
     registeredKinds,
+    leasesOf: (lane: string) => kindFilter(Infinity, { lane }).map((k) => k.leaseMs),
     version: config.version,
     hasCronOnlyLanes: cronOnlyKinds.length > 0,
     cronOnlyKinds,

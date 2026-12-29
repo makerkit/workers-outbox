@@ -26,6 +26,8 @@ export interface LaneConnection {
 
 export interface QueueSender {
   send(body: unknown, options?: { delaySeconds?: number }): Promise<unknown>;
+  /** Optional; a Cloudflare `Queue` has it. Without it a large fan-out is sent message by message. */
+  sendBatch?(messages: Iterable<{ body: unknown; delaySeconds?: number }>): Promise<unknown>;
 }
 
 /** Job ids or a lane, never payloads. */
@@ -49,6 +51,12 @@ export const systemClock: Clock = {
 export const MAX_QUEUE_DELAY_SECONDS = 86_400;
 
 export const MAX_IDS_PER_NUDGE = 100;
+
+/** Cloudflare's own limit for one `sendBatch`. */
+export const MAX_MESSAGES_PER_BATCH = 100;
+
+/** About 200 KB of nudge messages, under Cloudflare's 256 KB for one `sendBatch`. */
+export const MAX_IDS_PER_BATCH = 5_000;
 
 const UUID_TEXT_LENGTH = 36;
 

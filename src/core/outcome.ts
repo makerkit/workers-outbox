@@ -47,14 +47,26 @@ export const cancel = (input: { reason: string }): HandlerOutcome => ({
 export const TIMEOUT_CODE = 'timeout';
 export const LEASE_EXPIRED_CODE = 'lease_expired';
 
-// PostgreSQL text cannot contain NUL. Keep the handler's decision even for provider-supplied text.
-export function persistableText(value: string) {
-  return value.replaceAll('\0', '\uFFFD');
+/** Longest error code kept: codes are identities, compared and copied on every attempt. */
+export const MAX_CODE_LENGTH = 200;
+
+/** Longest cancellation reason kept. */
+export const MAX_REASON_LENGTH = 2_000;
+
+// PostgreSQL text cannot contain NUL, and its UTF-8 cannot hold a lone surrogate (also what a cut
+// through a pair leaves). Keep the handler's decision even for provider-supplied text, in exactly
+// the form it reads back: a code that changed in storage would never match its own streak.
+function persistableText(value: string, maxLength: number) {
+  return value.slice(0, maxLength).replace(/[\0\ud800-\udfff]/gu, '\uFFFD');
 }
+
+export const persistableReason = (reason: string) => persistableText(reason, MAX_REASON_LENGTH);
 
 export function handlerCode(code: string) {
   // A handled retry must never join the streak used by lease recovery.
-  return code === LEASE_EXPIRED_CODE ? 'handler_lease_expired' : persistableText(code);
+  return code === LEASE_EXPIRED_CODE
+    ? 'handler_lease_expired'
+    : persistableText(code, MAX_CODE_LENGTH);
 }
 
 export const HOOK_FAILED_CODE = 'hook_failed';

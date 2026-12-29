@@ -1,5 +1,10 @@
 import type { AnyJob } from '../core/define-job';
-import type { EnqueueRequest, Outbox, ScopedEnqueue } from '../runtime/create-outbox';
+import type {
+  EnqueueRequest,
+  Outbox,
+  ScopedEnqueue,
+  ScopedEnqueueMany,
+} from '../runtime/create-outbox';
 import type { PendingNudges } from '../runtime/transaction-scope';
 import type { OutboxDb } from '../runtime/types';
 
@@ -36,6 +41,12 @@ export interface RunSchedule {
   readonly cron: string;
   readonly name: string;
   /**
+   * How long `run` may take, commit included. Past it the transaction rolls back and the occurrence
+   * is lost. Default: an equal share of the tick's scheduling window among the schedules still to
+   * run, at least `operationTimeoutMs` and otherwise at most 5 minutes. Always ends with the window.
+   */
+  readonly timeoutMs?: number;
+  /**
    * Runs in a transaction on the outbox's connection, so reading app tables needs grants for the
    * outbox role. Derive every dedupe key from `scheduledAt`, so a repeated tick enqueues nothing new.
    */
@@ -43,6 +54,8 @@ export interface RunSchedule {
     occurrence: ScheduleOccurrence & {
       readonly tx: OutboxDb;
       readonly enqueue: ScopedEnqueue<readonly AnyJob[]>;
+      /** Many jobs of one kind in few statements: use it to fan out. */
+      readonly enqueueMany: ScopedEnqueueMany<readonly AnyJob[]>;
     },
   ) => Promise<void>;
 }
@@ -85,9 +98,22 @@ export function validateSchedules(schedules: readonly Schedule[]) {
       throw new Error(`createScheduledHandler: two schedules are named ${JSON.stringify(name)}`);
     }
 
+    if (
+      'run' in schedule &&
+      schedule.timeoutMs !== undefined &&
+      (!Number.isSafeInteger(schedule.timeoutMs) || schedule.timeoutMs < 1)
+    ) {
+      throw new Error(
+        `createScheduledHandler: schedule ${JSON.stringify(name)} timeoutMs must be a positive integer`,
+      );
+    }
+
     names.add(name);
   }
 }
+
+// A hung `run` must leave the sweep some of the tick.
+const MAX_DEFAULT_RUN_MS = 5 * 60_000;
 
 /** Waits between attempts; a transient failure retries within the tick, as dedupe makes it safe. */
 const RETRY_DELAYS_MS = [1_000, 4_000];
@@ -106,7 +132,19 @@ export async function runSchedules(
   const due = schedules.filter((schedule) => schedule.cron === cron);
   const notifications: PendingNudges[] = [];
 
-  for (const schedule of due) {
+  // One enqueue is an ordinary operation. A fan-out may legitimately take minutes.
+  const timeLimit = (schedule: Schedule, left: number) => {
+    if (!('run' in schedule)) return runtime.operationTimeoutMs;
+
+    const share = Math.floor((deadlineAt - runtime.nowMs()) / left);
+
+    return (
+      schedule.timeoutMs ??
+      Math.max(runtime.operationTimeoutMs, Math.min(MAX_DEFAULT_RUN_MS, share))
+    );
+  };
+
+  for (const [index, schedule] of due.entries()) {
     const name = nameOf(schedule);
     // Date setters mutate even a readonly property. Give every callback its own copy.
     const occurrence = () => ({ scheduledAt: new Date(scheduledAtMs), cron: schedule.cron });
@@ -118,9 +156,9 @@ export async function runSchedules(
 
         const { pending, tally } = await runtime.withConnection(
           (connection) =>
-            runtime.collectTransaction(connection.db, async (tx, enqueue) => {
+            runtime.collectTransaction(connection.db, async (tx, enqueue, enqueueMany) => {
               if ('run' in schedule) {
-                await schedule.run({ ...occurrence(), tx, enqueue });
+                await schedule.run({ ...occurrence(), tx, enqueue, enqueueMany });
 
                 return;
               }
@@ -137,6 +175,7 @@ export async function runSchedules(
               }
             }),
           deadlineAt,
+          timeLimit(schedule, due.length - index),
         );
 
         if (pending.length > 0) notifications.push(pending);

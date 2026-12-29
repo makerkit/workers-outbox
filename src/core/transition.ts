@@ -7,7 +7,7 @@ import {
   LEASE_EXPIRED_CODE,
   TIMEOUT_CODE,
   handlerCode,
-  persistableText,
+  persistableReason,
   type SettleOutcome,
 } from './outcome';
 import { MAX_RETRY_AFTER_MS, type RetryPolicy } from './retry-policy';
@@ -75,7 +75,7 @@ export function decideTransition(input: {
     case 'cancel':
       return {
         to: 'cancelled',
-        reason: persistableText(outcome.reason),
+        reason: persistableReason(outcome.reason),
         attemptOutcome: 'cancelled',
       };
 

@@ -71,19 +71,22 @@ export async function untilDeadline<T>(
 /** Resolves when `work` settles or `ms` of real time pass, whichever is first; never rejects. */
 export async function settledWithin<T>(work: Promise<T>, ms: number): Promise<Bounded<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const end = Date.now() + ms;
+  const endsAt = Date.now() + ms;
   const timeout = new Promise<{ done: false }>((resolve) => {
-    // Timers can fire early by Date.now(), and `remainingBudget` would then still have time left.
-    const check = () => {
-      const left = end - Date.now();
-
-      if (left <= 0) {
-        resolve({ done: false });
-      } else {
-        timer = setTimeout(check, left);
-      }
+    // A timer can fire just before `Date.now()` gets there. Budgets are measured by that clock, so
+    // ending early would leave the caller a last millisecond to start work in.
+    // Bounded, for a clock that stands still or jumps back.
+    const wait = (remaining: number, tries: number) => {
+      timer = setTimeout(
+        () => {
+          const left = endsAt - Date.now();
+          if (left > 0 && left <= remaining && tries > 0) wait(left, tries - 1);
+          else resolve({ done: false });
+        },
+        Math.max(0, remaining),
+      );
     };
-    timer = setTimeout(check, Math.max(0, ms));
+    wait(ms, 10);
   });
 
   try {

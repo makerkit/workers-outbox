@@ -25,6 +25,7 @@ export {
   type EnqueueRequest,
   type EnqueueResult,
   type ScopedEnqueue,
+  type ScopedEnqueueMany,
   type TenantScope,
   type Outbox,
   type OutboxOptions,

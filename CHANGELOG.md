@@ -1,20 +1,43 @@
 # Changelog
 
-## Unreleased
+## 0.0.7 — 2026-12-29
 
 ### Upgrade notes
 
+- **No database migration is required.** The optional `job_kind_due_idx` rarely serves claims now, so most installations can drop it.
+- The default `drainBudget` deadline is now 45 s plus the lane's longest lease (`timeoutMs + 35_000`), within the invocation, instead of a fixed 45 s. An explicit `drainBudget` is unchanged. Check that its deadline exceeds that lease, or drain messages cannot run the lane's longest jobs.
+- `enqueue` throws for a `delayMs` that is `NaN`, infinite or over 10 years. These used to fail in PostgreSQL and abort your transaction.
+- A `run` schedule may now take longer than `operationTimeoutMs`: up to its share of the scheduling window, at most 5 minutes. Set the schedule's `timeoutMs` to keep a shorter limit.
+- `continuation_skipped` events have a new reason, `already_draining`.
+- Error codes are stored up to 200 characters and cancellation reasons up to 2,000.
+- If you wrap a Queue in your own `QueueSender`, forward `sendBatch`.
 - **`tenantKey` is limited to 512 characters**, like `dedupeKey`. A longer one throws at enqueue. Very long keys could already fail to insert, because PostgreSQL limits the size of an index entry.
 - Don't run `drizzle-kit push` if you use an optional index: it drops them without asking. See "Optional performance migration" in the README.
 
 ### Tenant fairness
 
-- `createOutbox({ fairness: { lanes: ['default'] } })` makes tenants take turns on those lanes, so one tenant's backlog no longer holds back the rest. A nudge runs the job it names, then one job of the next waiting tenant. Drain messages and cron sweeps give every job to the next waiting tenant. Off by default. Without it, claims run the same SQL as before.
+- `createOutbox({ fairness: { lanes: ['default'] } })` makes tenants take turns on those lanes, so one tenant's backlog no longer holds back the rest. A nudge runs the job it names, then one job of the next waiting tenant. Drain messages and cron sweeps give every job to the next waiting tenant. Off by default; without it, claims ignore tenants.
 - It needs one index, `OUTBOX_FAIRNESS_MIGRATION` (`0003_tenant_fairness`) from `./sql`. It is not in `OUTBOX_MIGRATIONS` and doesn't need `0002_performance_indexes`. Check it with `verifyOutboxSchema(db, { fairness: true })`, which also reports an index with that name and another definition. Until the index is usable, jobs run as they would without the option, and `fairness_fallback` is emitted.
 - Expect more round trips per job and slower inserts. See "Tenant fairness" in the README.
 
+### Features
+
+- `enqueueMany` inserts many jobs of one kind in a few statements: on the outbox, as the third argument of `transaction` callbacks, and for `run` schedules.
+- `createOutbox({ waitUntil })` moves queue notifications after a commit to the background.
+- `retention.retiredKinds` cleans up finished jobs of kinds the app no longer registers.
+- `timeoutMs` on `run` schedules.
+
 ### Fixes
 
+- Drain messages run jobs with a `timeoutMs` of 10 seconds or more. Their lease never fit the fixed 45 s budget, so a backlog without nudges moved only 50 jobs per cron tick. Cron also starts a drain for long jobs the sweep has no time for.
+- Cron no longer adds another chain of drain messages on every tick while one is active, and chains that meet in one batch merge.
+- When one lane's connection fails, the sweep still reports and continues the work of the others, and a drain message continues instead of using up its queue retries.
+- Large fan-outs are announced through `sendBatch`, up to 5,000 jobs per call. Sequential sends ran out of the 10-second budget and left the rest to cron.
+- Claims, backlog checks and handoffs no longer scan due jobs of other kinds.
+- On Workers, a session that dies before the handler starts is replaced. If none is available within the job's timeout, the job is returned without spending an attempt or counting a crash.
+- `eraseTenant` no longer re-sorts the tenant's jobs for every batch, or fails when the whole erasure outlasts `operationTimeoutMs`.
+- Enqueue inserts again when cleanup deletes the job holding its `dedupeKey` at the same moment.
+- Unpaired surrogates in error codes and cancellation reasons are replaced before storage, so error streaks compare correctly.
 - A bounded wait could end slightly early, so an operator action that had used up its time could still send a nudge.
 
 ## 0.0.6 — 2026-12-14
